@@ -37,7 +37,13 @@ import os
 import tempfile
 from pathlib import Path
 
+try:
+    from common import IDENTIFIED_MODES
+except ImportError:            # context_manager.py used on its own
+    IDENTIFIED_MODES = frozenset({"bluetooth", "face"})
+
 GUEST_ID = "guest"
+_GREETING_UNCHANGED = object()
 
 
 class _SafeDict(dict):
@@ -101,6 +107,7 @@ class ContextManager:
                 self.profiles[pid]["id"] = pid
 
     def _write_json_atomic(self, path, data):
+        tmp = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
@@ -109,6 +116,11 @@ class ContextManager:
             os.replace(tmp, path)
             return True
         except OSError:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
             return False
 
     def _persist_profile(self, pid):
@@ -126,10 +138,11 @@ class ContextManager:
         return str(u) if u else None
 
     def profile_id(self, state):
-        """'guest' unless state.mode == 'bluetooth' AND state.user is not null."""
+        """'guest' unless the player was identified (mode 'bluetooth' or
+        'face') AND state.user is not null. Both ways load the same profile."""
         state = state or {}
         uid = self._user_id(state)
-        if state.get("mode") == "bluetooth" and uid:
+        if state.get("mode") in IDENTIFIED_MODES and uid:
             if uid not in self.profiles:     # first time we see this user
                 fresh = copy.deepcopy(self.guest)
                 fresh["id"] = uid
@@ -249,13 +262,49 @@ class ContextManager:
     def get_settings(self, state):
         return copy.deepcopy(self.get_profile(state).get("settings", self.default_settings()))
 
-    def save_settings(self, state, settings):
-        """Persist settings to the profile file. Bluetooth users only."""
+    def main_menu_greeting_styles(self):
+        """Return raw greeting templates, keeping profile placeholders intact."""
+        return dict(self.screens_doc["screens"]["SETTINGS"].get("greeting_styles", {}))
+
+    def get_main_menu_greeting(self, state):
+        """Read the player's stored subtitle override; None means default content."""
+        if not self.is_bluetooth_user(state):
+            return None
+        return self.get_profile(state).get("screen_overrides", {}).get("MAIN_MENU", {}).get("subtitle")
+
+    def save_settings(self, state, settings, *, menu_greeting=_GREETING_UNCHANGED):
+        """Atomically save settings and an optional MAIN_MENU subtitle change.
+
+        Bluetooth users only. A template creates or updates the override;
+        None deletes it. Omitting the argument preserves existing content.
+        """
         pid = self.profile_id(state)
         if pid == GUEST_ID:
             return False
-        self.profiles[pid]["settings"] = copy.deepcopy(settings)
-        return self._persist_profile(pid)
+        profile = self.profiles[pid]
+        updated = copy.deepcopy(profile)
+        updated["settings"] = copy.deepcopy(settings)
+
+        if menu_greeting is not _GREETING_UNCHANGED:
+            if menu_greeting is not None:
+                if menu_greeting not in self.main_menu_greeting_styles().values():
+                    return False
+                updated.setdefault("screen_overrides", {}).setdefault("MAIN_MENU", {})["subtitle"] = menu_greeting
+            else:
+                overrides = updated.get("screen_overrides", {})
+                menu = overrides.get("MAIN_MENU", {})
+                menu.pop("subtitle", None)
+                if not menu:
+                    overrides.pop("MAIN_MENU", None)
+                if not overrides:
+                    updated.pop("screen_overrides", None)
+
+        # Publish the new in-memory content only when the entire write succeeds.
+        if not self._write_json_atomic(self.dir / "profiles" / f"{pid}.json", updated):
+            return False
+        profile.clear()
+        profile.update(updated)
+        return True
 
     # --------------------------------------------------------------- score
     def save_score(self, state, score):

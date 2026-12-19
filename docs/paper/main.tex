@@ -1,0 +1,375 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,calc}
+\usepackage[hidelinks]{hyperref}
+% Red placeholders: every \fillme{...} must be replaced with real data or removed before submission.
+\providecommand{\fillme}[1]{\textbf{\textcolor{red}{[#1]}}}
+\begin{document}
+
+\title{AYATLA: A Multimodal, Context-Aware and Adaptive Hands-Free Gaming System}
+
+\author{
+\IEEEauthorblockN{Anas Mohamed}
+\IEEEauthorblockA{\textit{Faculty of Computer Science} \\
+\textit{MSA University}\\
+6th of October City, Egypt}
+\and
+\IEEEauthorblockN{Lydia Wagdi}
+\IEEEauthorblockA{\textit{Faculty of Computer Science} \\
+\textit{MSA University}\\
+6th of October City, Egypt}
+\and
+\IEEEauthorblockN{Youssef Tarek}
+\IEEEauthorblockA{\textit{Faculty of Computer Science} \\
+\textit{MSA University}\\
+6th of October City, Egypt}
+\and
+\IEEEauthorblockN{Ahmed Walid}
+\IEEEauthorblockA{\textit{Faculty of Computer Science} \\
+\textit{MSA University}\\
+6th of October City, Egypt}
+\and
+\IEEEauthorblockN{Abdelrahman Mohamed}
+\IEEEauthorblockA{\textit{Faculty of Computer Science} \\
+\textit{MSA University}\\
+6th of October City, Egypt}
+\and
+\IEEEauthorblockN{Youssef Gamal}
+\IEEEauthorblockA{\textit{Faculty of Computer Science} \\
+\textit{MSA University}\\
+6th of October City, Egypt}
+}
+
+\maketitle
+
+% =====================================================================
+\begin{abstract}
+Keyboard, mouse and handheld controllers remain the default way to play computer games, which excludes players who cannot or prefer not to hold a device and leaves the player's body, face and surroundings unused as sources of information. This paper presents AYATLA, an endless city runner that is played entirely without touching the computer, using one consumer webcam and an optional Bluetooth device. A central message hub connects separate processes for vision, player identification, game logic and an augmented reality viewer. The vision process tracks the body and hands for game control, recognises movement templates, detects and tracks physical objects, signs players in by face identification, monitors facial expression and estimates gaze. The game uses the identified player and the current screen to select and personalise its content, and two adaptive behaviours change the interface during play: the pace is eased when a sustained strained expression is estimated, and the heads-up display is decluttered or an attention cue is shown according to where the player looks. An arbitration layer gives each adaptive channel a single owner so that the two behaviours cannot conflict. All components share one camera stream, and each one can be disabled without stopping the game. The implementation passes 111 automated tests, and live checks on a laptop confirmed face sign-in, rejection of a non-enrolled face, expression-driven assistance, skeleton action recognition and confidence-gated gaze adaptation. Running the vision models in parallel threads raised the processing rate from about 4 to a median of 11.6 frames per second. A controlled user study is left for future work; the game already logs an adaptive and a baseline condition for it.
+\end{abstract}
+
+\begin{IEEEkeywords}
+hands-free interaction, multimodal interfaces, context awareness, face identification, facial expression, adaptive user interfaces, gaze tracking, object tracking, augmented reality
+\end{IEEEkeywords}
+
+% =====================================================================
+\section{Introduction}
+\label{sec:intro}
+Most games assume that the player holds an input device. For people with limited hand function, for players in shared or public spaces, and for exercise-oriented play, this assumption is a barrier. A webcam is now built into almost every laptop and can capture the posture, hands, face and gaze of a player as well as the objects around them. Using these signals for play is attractive, but each signal is noisy, they compete for the same camera and processor, and an interface that reacts to all of them at once can easily become confusing.
+
+AYATLA (``Run The City'') is a three-lane endless runner designed for the CS484 Human-Computer Interaction course at MSA University. The player changes lanes by stepping sideways, jumps and squats with the whole body, and navigates every menu with hand signs; no keyboard or mouse is needed from launch to exit. Earlier project phases produced the scenario, a PACT analysis, a survey, the screen designs, skeleton-based gesture control, Bluetooth identification and socket communication between processes. The fourth phase, reported here, extends the game with object detection and tracking, template-based action recognition for skeleton and object movement, face identification, expression monitoring, gaze tracking with a heatmap, context-based content management and an augmented reality (AR) companion view.
+
+The work pursues four objectives:
+\begin{enumerate}
+\item to keep the game fully playable hands-free while new perception modules are added to the same webcam pipeline;
+\item to recognise the player and the situation (screen, identity, tracking state) and to create, read, update and delete personal content according to that context~\cite{dey2001context};
+\item to adapt the interface to estimated expression and gaze in a way that is cautious, explainable and free of conflicts between adaptive channels;
+\item to verify the resulting system with automated tests and live measurements, and to prepare it for a controlled comparison of adaptive and baseline play.
+\end{enumerate}
+
+The paper describes the architecture (Section~\ref{sec:arch}), the methods behind each module (Section~\ref{sec:method}), the evaluation (Section~\ref{sec:eval}) and the limitations of the current system (Section~\ref{sec:limitations}). Throughout, we separate features that are implemented and verified from those that are only partially verified or proposed.
+
+% =====================================================================
+\section{Related Work}
+\label{sec:related}
+
+\subsection{Vision-Based Hands-Free Interaction}
+Landmark trackers that run in real time on ordinary hardware have made the body and hands practical input channels. MediaPipe~\cite{lugaresi2019mediapipe} provides such pipelines, including BlazePose for the body~\cite{bazarevsky2020blazepose} and a hand tracker that returns 21 landmarks per hand~\cite{zhang2020hands}. Games and installations built on these trackers typically map postures to commands with hand-written rules or with small classifiers trained on recorded examples. AYATLA follows this approach for control and adds further channels that describe the player rather than command the game.
+
+\subsection{Gesture and Action Recognition}
+Wobbrock, Morris and Wilson asked users to propose gestures for a surface interface~\cite{wobbrock2009userdefined}. Their elicitation approach raises a design question for hands-free games: which movements would players associate with an intended response? AYATLA uses lateral steps for lane changes and a squat for passing beneath an obstacle. These mappings follow the spatial demands of the game, and their usability requires separate evaluation with players.
+
+A camera-based game must also interpret movement over time. BlazePose estimates 33 body landmarks for one person~\cite{bazarevsky2020blazepose}, which makes it possible to follow individual body parts across frames. A single frame, however, may show the same wrist position during both the upward and the downward phase of a jump, so the order of observations matters. For objects, Johnson and Hogg modelled the distribution of tracked object trajectories for event recognition~\cite{johnson1995trajectories}. In AYATLA the object class alone cannot specify an intended action: a player can move the same bottle in a circle or along a horizontal line. The track identifier is therefore kept to link observations across frames, and the geometry of each resulting stroke is classified.
+
+The \$1 recognizer matches two-dimensional strokes against a few stored examples by geometric distance, without a training stage~\cite{wobbrock2007dollar}. It suits a small vocabulary because developers can inspect and replace individual templates. Its successor \$P treats a gesture as an unordered cloud of points, which removes the dependence on stroke order and handles multi-stroke input~\cite{vatavu2012pdollar}. In AYATLA, a sequence of body landmarks or tracked object centres supplies the stroke. Direction carries meaning here, because left and right swipes have similar shapes but request different actions, so rotation is restricted during matching.
+
+\subsection{Object Detection and Tracking}
+The YOLO family reformulated detection as a single regression over an image grid and made high frame rates possible~\cite{redmon2016yolo}. Later generations improved the backbone and the detection head while remaining deployable on central processors; YOLO26, used here, provides an end-to-end detector that needs no separate non-maximum suppression step~\cite{jocher2026yolo26}. Detection alone gives no identity over time, so association-based trackers link boxes across frames: DeepSORT adds appearance features to motion prediction~\cite{wojke2017deepsort}, while ByteTrack also associates low-confidence boxes in a second matching stage, which keeps tracks alive under occlusion and blur~\cite{zhang2022bytetrack}.
+
+\subsection{Face Identification and Expression-Driven Adaptation}
+Lightweight face detectors such as YuNet locate faces and five facial points within milliseconds on a laptop processor~\cite{wu2023yunet}, and embedding networks trained with margin-based losses, such as SFace~\cite{zhong2021sface}, map aligned faces to vectors that can be compared by cosine similarity. Expression classifiers are commonly trained on crowd-labelled datasets such as FER+~\cite{barsoum2016ferplus}, and facial blendshape coefficients can now be estimated from a single image~\cite{grishchenko2023blendshapes}. Adapting game difficulty to the player's state has been studied as dynamic difficulty adjustment~\cite{hunicke2005dda}, and affective signals have been used to drive that adjustment~\cite{chanel2011emotion}. At the same time, a large review concluded that facial movements are not reliable or specific indicators of emotion~\cite{barrett2019emotional}. AYATLA therefore treats expression only as an estimate of a facial configuration and uses it for small, reversible changes.
+
+\subsection{Gaze, Context Awareness and Augmented Reality}
+Remote gaze estimation from images is surveyed in~\cite{hansen2010eye,kar2017review}; its use as an implicit rather than a command channel avoids unintended selections~\cite{jacob1990}. Context, in the sense of any information that characterises the situation of the user and the application~\cite{dey2001context}, guides which content AYATLA shows. AR integrates virtual objects with a real scene in real time~\cite{azuma1997survey}; AYATLA uses marker-based AR to mirror the running game in the player's physical space.
+
+% =====================================================================
+\section{System Architecture}
+\label{sec:arch}
+AYATLA is written in Python and runs as cooperating operating-system processes on one laptop (Fig.~\ref{fig:arch}). They communicate over local TCP sockets through a hub that listens on the loopback address and exchanges newline-delimited JSON messages. Every client introduces itself with a role (vision, bluetooth, game or ar). The hub owns the shared state, which holds the current screen context, the identification mode (Bluetooth, face or guest), the active player and the calibration status. It updates this state from incoming events, rejects unknown message types and relays every known event to all other connected clients. High-rate streams such as gaze samples, object lists and the AR feed are forwarded without being written to the log.
+
+\begin{figure}[tbp]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  box/.style={draw, rounded corners=2pt, align=center, minimum height=7mm, inner sep=3pt},
+  mod/.style={box, fill=blue!6, minimum width=32mm},
+  proc/.style={draw, rounded corners=3pt, thick, inner sep=4pt},
+  arr/.style={-{Stealth[length=2mm]}, thick},
+  lbl/.style={font=\sffamily\scriptsize, align=center, fill=white, inner sep=1pt}]
+% vision process
+\node[box, fill=gray!15, minimum width=32mm] (cam) {Webcam frame\\(single capture)};
+\node[mod, below=3mm of cam] (pose) {Pose + Hands\\lanes, signs, \$P};
+\node[mod, below=2mm of pose] (yolo) {YOLO26n + ByteTrack\\objects, trajectories};
+\node[mod, below=2mm of yolo] (face) {Face module\\YuNet, SFace, FER+,\\blendshapes};
+\node[mod, below=2mm of face] (gaze) {Gaze module\\Face Mesh + iris,\\ridge mapping};
+\node[proc, fit=(cam)(gaze), label={[font=\sffamily\small\bfseries]above:vision.py}] (vis) {};
+% hub
+\node[box, fill=orange!15, minimum width=24mm, minimum height=28mm, right=26mm of yolo.east, yshift=-6mm, thick] (hub) {\textbf{Hub}\\[2pt]TCP 127.0.0.1:5000\\JSON lines\\[2pt]shared state:\\context, mode,\\player, calibration};
+% bluetooth
+\node[box, fill=green!8, minimum width=24mm, above=10mm of hub, thick] (bt) {\textbf{bluetooth\_id.py}\\BLE device scan};
+% game
+\node[mod, fill=violet!7, right=22mm of hub, yshift=13mm, minimum width=30mm] (cm) {Context manager\\profiles, content, CRUD};
+\node[mod, fill=violet!7, below=2mm of cm, minimum width=30mm] (arb) {Adaptation arbiter\\channel owners};
+\node[mod, fill=violet!7, below=2mm of arb, minimum width=30mm] (ui) {Screens and run\\(Pygame)};
+\node[proc, fit=(cm)(ui), label={[font=\sffamily\small\bfseries]above:game.py}] (game) {};
+% AR
+\node[box, fill=teal!10, below=9mm of ui, minimum width=30mm, thick] (ar) {\textbf{Unity AR (Vuforia)}\\marker-based mirror};
+% arrows
+\draw[arr] (cam) -- (pose);
+\draw[arr] (vis.east |- yolo.east) ++(0,0) -- node[lbl, above, yshift=2pt] {gestures, objects,\\face, expression,\\gaze} (hub.west |- yolo.east);
+\draw[arr] (hub.west |- face.east) -- node[lbl, below, yshift=-1pt] {context,\\commands} (vis.east |- face.east);
+\draw[arr] (bt) -- node[lbl, right] {user\_id} (hub);
+\draw[arr] (hub.east |- cm.west) -- node[lbl, above] {state, events} (game.west |- cm.west);
+\draw[arr] (game.west |- ui.west) -- node[lbl, below, yshift=-2pt] {context requests,\\run\_state} (hub.east |- ui.west);
+\draw[arr] (hub.south) |- node[lbl, pos=0.75, below] {run\_state (10 Hz)} (ar.west);
+\end{tikzpicture}}
+\caption{AYATLA architecture. Only the vision process opens the webcam; all modules run on its frames. The hub keeps the shared state and relays typed JSON messages between the vision, Bluetooth, game and AR roles.}
+\label{fig:arch}
+\end{figure}
+
+\textit{Single camera owner.} Only the vision process opens the webcam, and the player can choose which camera to use at start-up and later in the settings. A capture thread keeps only the newest frame, so processing never works on queued, outdated images. Each mirrored frame is passed to the body and hand trackers, the object tracker, the face module and the gaze module. Pose and hand landmarks are computed in parallel on every processed frame, and gaze reuses the pose result. The object tracker runs on a background thread on every third frame, and the face module analyses about five frames per second on another background thread, active only in the contexts that need it (identification on the menu and player-selection screens, expression during a run). Because the models together run slower than the camera, the debug view is drawn on its own thread at the camera's frame rate, using the most recent landmarks; the same thread sends a small camera image that the game shows during a run so that players can see where they stand relative to the lanes. Each module is optional: if its model files are missing or a command-line switch disables it, vision reports the module as unavailable and the rest of the game is unaffected.
+
+\textit{Context and identity.} The game asks the hub to change context (for example from the main menu to a run) and reacts to the state the hub broadcasts. A player can be identified by a registered Bluetooth device or by face; both modes load the same per-player profile, while guest mode never stores anything. The hub also enters a tracking-lost context when the body disappears from view and restores the previous context when tracking recovers.
+
+\textit{Adaptation.} The game contains one adaptation arbiter through which every adaptive change passes (Section~\ref{sec:arbiter}). It records the source, channel, requested value and outcome of each request, so that adaptive and baseline sessions can be compared afterwards.
+
+\textit{Integration process.} Each member developed on a feature branch created from the stable main branch, and all branches were merged into a shared integration branch with three-way merges. Conflicts in shared files (the hub, the game and the screen content description) were resolved by hand so that no member's behaviour was removed, and every change was recorded in an integration log.
+
+% =====================================================================
+\section{Methodology}
+\label{sec:method}
+
+\subsection{Body Control and Template-Based Action Recognition}
+\label{sec:gesture}
+MediaPipe Pose and Hands~\cite{bazarevsky2020blazepose,zhang2020hands} run on every frame. Lane selection uses the position of the body: the image is divided into thirds, and the third that contains most visible body landmarks for a short stable period becomes the lane. A squat is reported when the head drops below a horizontal line at 30\% of the image height, and a jump when both wrists rise above that line; each event must re-arm before it can repeat. Menu commands use hand signs (one to four fingers, OK sign, open palm, thumbs up) and a crossed-arms ``X'' held for a set time. Signs are recognised by rules on finger landmarks, and a nearest-neighbour match against recorded examples overrides the rules when it is close enough.
+
+The gameplay jump is additionally confirmed by template matching with the \$P point-cloud recognizer~\cite{vatavu2012pdollar}: a one-second window of upper-body features (nose, shoulder midpoint and both wrists, expressed relative to the player's neutral shoulder position in shoulder widths) is resampled and compared with recorded templates after a cheap motion check. Because \$P ignores point order, the measured direction of movement selects the candidate class and \$P confirms it with a score threshold.
+
+\textit{\$1 action recognition.} For Phase~IV, a separate recognizer based on the \$1 algorithm~\cite{wobbrock2007dollar} classifies trajectories of the skeleton and of tracked objects. It runs beside the gameplay controls and publishes \texttt{action} events; the game keeps its existing gesture controls, so a movement cannot trigger a second command through this channel.
+
+\textit{Skeleton trajectories.} The vision process reuses the shoulder-normalised coordinates of the nose, shoulder midpoint and both wrists, so no additional pose inference is needed. The recognizer keeps a rolling history for each landmark and clears it when tracking is lost. It favours the nose when its path reaches 0.8 shoulder widths and enough samples exist; otherwise it considers the more active wrist before falling back to an eligible nose path. Eligible trajectories are compared with templates of the same landmark stream. The 35 stored examples, derived from the team's recorded MediaPipe samples, represent jumping, squatting, leaning left and leaning right. A similarity threshold of 0.75 and a cooldown prevent repeated detections during one movement.
+
+\textit{Object trajectories.} The object input comes from the tracker in Section~\ref{sec:yolo}. A separate action service receives the per-frame object list through the hub, keeps one history per track identifier using the normalised centre of each box, and ignores the person class, whose movement is covered by the skeleton recognizer. A stroke ends when the object stops moving or its track expires, and minimum sample-count and path-length checks discard short traces. Eight templates cover four swipe directions, clockwise and counter-clockwise circles, a check mark and a zigzag. The class label travels with the result, so different objects can produce the same action and the same object can produce different actions. The object similarity threshold is 0.72.
+
+\textit{Matching and communication.} Both pipelines resample each path to 64 equally spaced points, scale it uniformly into a 250-unit square and centre it. The matcher searches within $\pm15^\circ$ of the observed orientation and selects the template with the smallest mean distance $d$ between corresponding points. The score is $1-d/(0.5\sqrt{2}\cdot250)$, clipped to $[0,1]$; it expresses geometric fit and is not a probability. Accepted actions are published to the hub as JSON with the source (skeleton or object), name, score, track identifier and object label.
+
+\subsection{Object Detection and Tracking}
+\label{sec:yolo}
+The object module had to report, in real time, the class, box, confidence, a persistent identity, the position and a short trajectory for each relevant object, without opening a second camera or slowing the existing gesture control. It uses the nano model of YOLO26~\cite{jocher2026yolo26} through the Ultralytics interface, with ByteTrack~\cite{zhang2022bytetrack} for association across frames. To limit processor load while pose and hand models share the same process, inference uses an input size of 480 pixels and a confidence threshold of 0.35, and only a subset of COCO classes relevant to a desk or lab setting is kept: person, sports ball, bottle, cup, mouse, remote, keyboard, cell phone and book.
+
+Detection and tracking run on a background thread, by default on every third processed frame, so the gesture loop never waits for them. Each update appends the centre of each track to a bounded history of about 32 points and publishes an \texttt{objects} message to the hub. Each entry contains the track identifier, class, confidence, pixel box and centre, the same quantities normalised to the image size, the trajectory in both forms and the age of the track in frames. Normalised coordinates allow the action recognizer and the AR view to use positions without knowing the camera resolution. Boxes, labels and trajectories are drawn on the vision debug window. A stable non-person track held in the upper part of the image can raise the existing \texttt{object\_power\_up} event, so detected objects can grant power-ups; the earlier colour-based detector remains available as a fallback. Object tracking complements but never replaces skeletal control, and if the weights cannot be loaded, the game continues with gestures alone.
+
+\subsection{Face Identification}
+\label{sec:faceid}
+Face identification lets a registered player sign in by standing in front of the camera instead of pairing a Bluetooth device. It is implemented with OpenCV's model-zoo networks: YuNet for detection and five-point landmarks~\cite{wu2023yunet} and SFace for 128-dimensional embeddings~\cite{zhong2021sface}.
+
+\textit{Detection and alignment.} Detection runs on a copy of the frame scaled to 0.75, keeps faces with a detector score of at least 0.9 and ignores faces narrower than 40 pixels. When several faces are visible, the largest is used. The five landmarks are used to align and crop the face before embedding, and embeddings are L2-normalised.
+
+\textit{Enrolment and consent.} Enrolment is reached from the player-selection screen and begins with a consent screen that states what is stored, where and how to delete it; the player must confirm with a gesture before any sample is taken. The module then collects 15 embeddings at least 0.25\,s apart, so that small changes of head pose are included. A sample is accepted only if the face is at least 80 pixels wide and the aligned crop is sharp (variance of the Laplacian of at least 30). Enrolment that does not complete within 25\,s is cancelled. On success the game creates a new player profile in the same profile store that Bluetooth players use, so both identification modes share settings, scores and personal content.
+
+\textit{Matching and decision.} For each analysed frame the module computes the cosine similarity between the live embedding and every stored embedding and keeps the best score per player. A frame supports a player only if that score is at least 0.40, above OpenCV's recommended matching threshold of 0.363, and exceeds the second-best player by at least 0.05. A sign-in is issued when four of the last six analysed frames (about 1.2\,s) support the same player. A visible face that supports nobody for 3\,s is reported as unknown; the screen then offers to register the face or to try again, and guest play remains one step away. If no decision arrives within 4\,s of choosing face sign-in, the game falls back to Bluetooth identification. Table~\ref{tab:faceparams} summarises the parameters.
+
+\textit{Privacy.} Only embeddings, a display name and the consent flag are stored, in a local folder that is excluded from version control; no images are saved. A command-line option lists the enrolled players and another deletes a player's face data.
+
+\begin{table}[tbp]
+\caption{Face Identification and Expression Parameters}
+\label{tab:faceparams}
+\centering
+\footnotesize
+\begin{tabular}{|l|p{0.60\columnwidth}|}
+\hline
+\textbf{Stage} & \textbf{Setting} \\
+\hline
+Analysis rate & every 0.2\,s; identify on menu screens, expression only while playing \\
+Detection & YuNet, score $\ge0.9$, face width $\ge40$ px \\
+Enrolment & 15 samples, $\ge0.25$\,s apart, width $\ge80$ px, sharpness $\ge30$, 25\,s timeout \\
+Sign-in & cosine $\ge0.40$, margin $\ge0.05$, 4 of 6 frames; unknown after 3\,s \\
+FER+ gate & top class probability $\ge0.55$ \\
+Tension & max(brow down, mouth frown, mouth press); rest = 10th percentile over $\approx$60\,s; margin 0.10, range 0.30 \\
+Smoothing & EMA, $\alpha=0.2$ \\
+Strained & on $>0.6$ for 4\,s; off $<0.4$ for 6\,s \\
+Assist & speed $\times0.85$, row gap $\times1.2$, eased over 2\,s, $\le1$ switch per 10\,s \\
+\hline
+\end{tabular}
+\end{table}
+
+\subsection{Expression Monitoring and Adaptive Interface}
+\label{sec:expression}
+During a run, the face module estimates one of three coarse states: \emph{positive}, \emph{neutral} or \emph{strained}. Following~\cite{barrett2019emotional}, we do not claim that these states reveal what the player feels; they describe a facial configuration, and the interface labels them as estimated expressions.
+
+\textit{Two evidence sources.} The first source is the FER+ classifier~\cite{barsoum2016ferplus}, which returns probabilities for eight classes on a $64\times64$ grey-scale crop. Happiness is mapped to positive; neutral and surprise to neutral; and sadness, anger, disgust, fear and contempt to strained. Frames whose top class probability is below 0.55 are ignored. In live tests (Section~\ref{sec:eval}) FER+ recognised smiles well but scored a deliberate frown as neutral with high probability, so a second source was added: the MediaPipe Face Landmarker, which predicts 52 blendshape coefficients~\cite{grishchenko2023blendshapes}. A tension value $\tau$ is taken as the largest of three left--right averaged coefficients: brow lowering, mouth-corner frown and lip pressing.
+
+\textit{Per-player baseline.} Resting faces differ, so $\tau$ is compared with the player's own resting level $b$, defined as the 10th percentile of the values observed in the last 300 analysed frames (about one minute); a default of 0.10 is used until ten samples exist. The baseline is reset whenever a new player may be in front of the camera. The tension evidence is
+\begin{equation}
+s_\tau=\min\!\left(1,\;\max\!\left(0,\;\frac{\tau-b-0.10}{0.30}\right)\right). \label{eq:tension}
+\end{equation}
+
+\textit{Fusion and smoothing.} The strained score of the current frame is the larger of the FER+ strained probability and $s_\tau$; the positive score comes from FER+. Scores are smoothed by an exponential moving average with $\alpha=0.2$, roughly one second at the analysis rate, and the last estimate is held for 2\,s when the face is briefly lost. Hysteresis then decides the state: strained turns on when its smoothed score stays above 0.6 for 4\,s and off when it stays below 0.4 for 6\,s; positive uses the same levels with 2\,s and 3\,s. This prevents a single grimace from changing the game.
+
+\textit{Adaptive behaviour.} When the strained state is active, the game requests \emph{assist} mode for the pace channel. Assist reduces the running speed to 85\% and widens the gap between obstacle rows by 20\%; the change is eased over 2\,s, and assist can switch on or off at most once every 10\,s. A short message explains the change, and a small chip shows the estimated expression (Fig.~\ref{fig:assist}). A positive state only adds a brief encouragement and never makes the game harder. Every decision is appended to an adaptation log with the time, profile, context, source, channel, action and state. Players can disable expression adaptation per profile, and a command-line switch disables it for a whole session.
+
+\begin{figure}[tbp]
+\centerline{\includegraphics[width=\columnwidth]{fig_assist.png}}
+\caption{Expression-driven assist mode during a run. The chip at the top explains the change and names the estimated expression; the panel at the bottom left shows that the pace is being eased. Rendered from the game with a simulated strained estimate.}
+\label{fig:assist}
+\end{figure}
+
+% ---------------------------------------------------------- GAZE (Abdelrahman Mohamed)
+\subsection{Gaze Tracking and Gaze-Adaptive Interface}
+\label{sec:gaze}
+
+\subsubsection{Design Constraints}
+Players control AYATLA with the whole body while standing roughly one to two metres from a laptop webcam. The gaze component therefore had to rely on that webcam alone, share its video stream with the gesture recognisers, leave every game command to the body and hands, and fall back safely when its estimate is unreliable. Treating gaze as a command channel would turn ordinary looking into unintended input, the ``Midas touch'' problem identified by Jacob~\cite{jacob1990}. In AYATLA, gaze is therefore an implicit signal: it changes how the interface is presented but never issues a game action.
+
+\subsubsection{Pose-Guided Face Region}
+The vision process already estimates body pose with MediaPipe Pose (BlazePose~\cite{bazarevsky2020blazepose}) on every mirrored $1280\times720$ frame. At play distance the face covers a small part of that frame, and during development the face-mesh model failed to locate a face in a full frame although it located the same face after cropping. Our module therefore derives a square head region from the nose, eye and ear landmarks of the pose result, with a side of $\max(2.4\,d_\mathrm{ears},\,5\,d_\mathrm{eyes})$, smooths it between frames and rescales it to $320\times320$ pixels. No further camera access or detector is required.
+
+\subsubsection{Eye and Iris Landmarks}
+The head region is passed to MediaPipe Face Mesh~\cite{lugaresi2019mediapipe,kartynnik2019facemesh} with iris refinement~\cite{ablavatski2020iris}, which yields 478 landmarks, five of them per iris. All landmarks are converted back to pixel coordinates of the full frame so that both axes share one unit.
+
+\subsubsection{Gaze Features}
+Let $\mathbf{u}$ be the unit vector joining the outer corners of the two eyes and $\mathbf{v}$ its downward normal. For an eye with corners $\mathbf{c}_o$ and $\mathbf{c}_i$, midpoint $\mathbf{m}$, width $w=\lVert\mathbf{c}_i-\mathbf{c}_o\rVert$ and iris centre $\mathbf{p}$ (the mean of the central iris landmark and of the four contour landmarks), we compute
+\begin{equation}
+h=\frac{(\mathbf{p}-\mathbf{m})\cdot\mathbf{u}}{w},\qquad
+g_v=\frac{(\mathbf{p}-\mathbf{m})\cdot\mathbf{v}}{w}. \label{eq:eyefeat}
+\end{equation}
+The two eyes are combined with weights proportional to $w$, so the eye that appears larger in the image dominates. Two head-orientation cues are added: a yaw term, the offset of the nose tip from the cheek midpoint along $\mathbf{u}$ divided by face width, and a pitch term, the depth of the nose tip below the eye line divided by that of the chin. The resulting vector $\mathbf{f}=(h,g_v,\mathit{yaw},\mathit{pitch})$ belongs to the feature-based family of remote gaze estimators reviewed in~\cite{hansen2010eye,kar2017review}.
+
+\subsubsection{Confidence}
+Every frame is scored by
+\begin{equation}
+c=c_\mathrm{open}\,(0.4+0.6\,c_\mathrm{res})\,(0.5+0.5\,c_\mathrm{agree})\,c_\mathrm{pose}, \label{eq:conf}
+\end{equation}
+where each factor lies in $[0,1]$. The openness factor $c_\mathrm{open}$ rises linearly as the lid gap relative to eye width grows from 0.12 to 0.22, which rejects blinks in the spirit of landmark-based openness measures~\cite{soukupova2016blink}; $c_\mathrm{res}$ rises as the eye width grows from 6 to 18 camera pixels; $c_\mathrm{agree}$ drops when the horizontal estimates of the two eyes disagree; and $c_\mathrm{pose}$ drops as head position, scale and orientation depart from their calibration values. Frames with $c<0.30$ are discarded.
+
+\subsubsection{Calibration}
+Gaze calibration is a context of its own in the hub, entered automatically after body calibration. Vision controls the timing and the game only draws the targets. Nine fitting targets (centre, corners and edge midpoints at 10\% and 90\% of the canvas) are followed by four validation targets at 30\% and 70\% that never enter the fit. For each target, 0.9\,s are left for the eyes to settle and are not recorded, and the next 1.1\,s are recorded; with fewer than eight usable frames the recording is extended by up to 1.5\,s, after which the target is skipped. Frames further than four median absolute deviations from their target's median are removed, and a model is fitted only when at least seven fitting targets remain. The procedure lasts about 26\,s, and its raw data are stored for analysis.
+
+\subsubsection{Mapping to Screen Coordinates}
+Standardised features $\mathbf{z}$ are expanded to the second-order vector $\mathbf{x}=[1,\mathbf{z},\mathbf{z}^2,z_hz_v,z_hz_\mathit{yaw},z_vz_\mathit{pitch}]$ and mapped to normalised canvas coordinates by ridge regression~\cite{hoerl1970ridge},
+\begin{equation}
+\mathbf{W}=(\mathbf{X}^\top\mathbf{X}+\lambda\mathbf{I}')^{-1}\mathbf{X}^\top\mathbf{T}, \label{eq:ridge}
+\end{equation}
+in which $\mathbf{I}'$ excludes the intercept from the penalty. The value of $\lambda\in\{0.01,0.1,1,10,100\}$ is selected by leave-one-target-out cross-validation. Regularised regression from eye features to screen positions also underlies the WebGazer webcam tracker~\cite{papoutsaki2016webgazer}, whereas appearance-based methods learn the mapping from large image collections~\cite{zhang2015appearance}. Accuracy is reported as the mean distance between the median prediction and each validation target, as a fraction of the screen width. A calibration is labelled good up to 8\%, fair up to 15\% and poor above, and the interface adapts only when the error is at most 15\%.
+
+\subsubsection{Temporal Smoothing}
+Estimates are filtered with the One Euro filter~\cite{casiez2012oneeuro} (minimum cut-off 0.8\,Hz, $\beta=0.4$, derivative cut-off 1\,Hz), which suppresses jitter during fixations while keeping lag small during saccades. The last estimate is held for 0.4\,s to bridge blinks; afterwards the stream is flagged as invalid. Gaze reaches the game at 15\,Hz, only after a successful calibration and only on the play and menu screens.
+
+\subsubsection{Gaze Heatmap}
+The game logs every gaze sample with its time, screen, confidence, area of interest, study condition and data source. One heatmap session corresponds to one run; it restarts with each new run and can be cleared manually. Samples with $c\ge0.35$ are added, weighted by $c$, to a $480\times270$ grid, a quarter of the $1920\times1080$ canvas. The grid is convolved with a Gaussian whose standard deviation equals half the calibration error (at least 40 canvas pixels), normalised and colour-coded over a clean frame of the screen on which the samples were collected, a common point-based way of presenting eye-tracking data~\cite{blascheck2017vis}. Each run also produces a summary of the gaze share per area of interest (HUD strip, road, live panel, periphery and off-screen) together with the attention-cue events, and an offline tool combines heatmaps per participant or condition.
+
+\subsubsection{Gaze-Adaptive Interface}
+Because webcam gaze is coarse, the adaptation works on large screen areas rather than on single widgets. Two visible changes are made on the play screen (Fig.~\ref{fig:gazeadapt}). First, after 1.0\,s of looking at the road the four HUD panels fade to 45\% opacity; a 0.25\,s look at the HUD strip restores full opacity and highlights the nearest panel for 1.2\,s, and a collected power-up never falls below 80\%. Second, when the gaze has been off the road for 0.35\,s while an obstacle in the player's lane is at most 1.4\,s away, that lane pulses and an ``EYES ON THE ROAD'' label appears at the gaze position, linked to the obstacle. The cue ends once the gaze has been back on the road for 0.2\,s, when the obstacle has passed or when the run ends, and the time taken to look back is logged; a 2\,s pause separates cues. With invalid or low-confidence gaze ($c<0.35$), or a calibration above 15\%, the original interface remains unchanged.
+
+\begin{figure}[tbp]
+\centerline{\includegraphics[width=\columnwidth]{fig_gaze_hud_dimmed.png}}
+\vspace{2pt}
+\centerline{\includegraphics[width=\columnwidth]{fig_gaze_cue.png}}
+\caption{Gaze-adaptive play screen. Top: HUD panels faded while the gaze rests on the road. Bottom: eyes-on-road cue shown at the gaze position while an obstacle approaches in the player's lane. Screens rendered from the game with simulated gaze input.}
+\label{fig:gazeadapt}
+\end{figure}
+
+\subsubsection{Evaluation Support}
+A participant label and a condition flag are passed at start-up. In the baseline condition gaze is logged but the interface is left unchanged, and cues that would have appeared are recorded, so that adaptive and baseline runs can be compared on calibration error, gaze share on the road, number of cues, time to look back, distance and score. Table~\ref{tab:gazeparams} lists the main parameters.
+
+\begin{table}[tbp]
+\caption{Main Parameters of the Gaze Pipeline}
+\label{tab:gazeparams}
+\centering
+\footnotesize
+\begin{tabular}{|l|p{0.62\columnwidth}|}
+\hline
+\textbf{Stage} & \textbf{Setting} \\
+\hline
+Face region & $\max(2.4\,d_\mathrm{ears},5\,d_\mathrm{eyes})$, $320\times320$ px \\
+Confidence & openness 0.12--0.22; eye width 6--18 px; $c\ge0.30$ \\
+Calibration & 9 fitting + 4 validation targets; 0.9\,s / 1.1\,s \\
+Mapping & 2nd-order ridge; $\lambda$ by leave-one-target-out \\
+Smoothing & One Euro, 0.8\,Hz, $\beta=0.4$; 0.4\,s blink hold \\
+Heatmap & $480\times270$ grid; $\sigma\ge40$ px \\
+Adaptation & dwell 1.0 / 0.25 / 0.35\,s; horizon 1.4\,s; error $\le15\%$ \\
+\hline
+\end{tabular}
+\end{table}
+
+\subsection{Coordination of the Adaptive Behaviours}
+\label{sec:arbiter}
+Expression and gaze both change the interface, so without coordination they could issue contradictory or rapidly alternating changes. Every adaptive request therefore passes through a single arbitration layer in the game. Each interface channel has one owner: gaze controls HUD visibility and the attention cue, while the expression module controls pace, difficulty, theme and encouragement. Requests from a non-owner are refused, the shared banner follows the priority order safety, adaptive, informative, and each channel may change at most once per 0.25--5\,s depending on its type. Changes to gameplay requested by the expression module are postponed while the eyes-on-road safety cue is visible, so the pace never shifts while the player is being warned about an obstacle. Every decision, including refused and postponed requests, is logged.
+
+\subsection{Context Awareness and Context-Based Content}
+\label{sec:context}
+Context in AYATLA is the combination of the current screen, the identification mode, the identified player and the tracking state, which the hub maintains as shared state~\cite{dey2001context}. A context manager in the game resolves the content of each screen from a description file, the player's profile and context-specific overrides, so the same screen can show different text and options for a guest, a Bluetooth player and a face-identified player. The tracking-lost behaviour from the scenario is preserved: when the body leaves the frame for about two seconds the hub stores the previous context and switches to a tracking-lost screen, the run freezes, and the previous context is restored, followed by a short get-ready period, once the body is stable again.
+
+On this basis, an identified player can create, read, update and delete a personal main-menu greeting without touching the computer. In the settings screen the player selects the greeting row with a four-finger sign, chooses a style by stepping sideways and confirms with the OK sign. Choosing a personal style for the first time creates an override in the player's profile; the main menu reads and displays it whenever that player is identified; choosing another style updates it; and choosing the default removes it, restoring the normal contextual greeting. The stored templates keep placeholders for the player's name and best score, so the greeting stays current. Profile writes are atomic: a failed write keeps the previous content and shows a retry message. The greeting row is disabled for guests, and each player's greeting is stored only in that player's profile.
+
+\subsection{Augmented Reality Companion}
+\label{sec:ar}
+The AR component is a Unity scene that uses Vuforia Engine with a printed image target in front of the laptop webcam. A small virtual city track is anchored to the marker, and a runner, obstacles, coins and the score are drawn on it~\cite{azuma1997survey}. The Unity client connects to the hub with the \texttt{ar} role and receives a read-only \texttt{run\_state} snapshot that the game publishes about ten times per second while a run is in progress; the snapshot contains the lane and vertical state of the runner, the nearby objects and the score. When no game is running, a simulator animates the track and labels it as a demonstration. The scene runs in the Unity Editor using Vuforia's webcam play mode. Because a webcam can normally be opened by only one program, the live AR mirror currently runs with AYATLA in keyboard mode, and simultaneous gesture control and AR would require a second camera; this combination has not been tested.
+
+% =====================================================================
+\section{Evaluation}
+\label{sec:eval}
+
+\subsection{Implementation Verification}
+The integrated system is covered by 111 automated tests that run without a camera: hub routing and roles (6), face identification and expression logic (28), context-based greeting CRUD and context recovery (17), the AR feed (2), the gaze pipeline (22), the object tracker with a stand-in model (8), the \$1 action recognizer (12), camera selection, the in-run camera view, the debug-view toggle and the time-of-day sky (10), and cross-module integration (6). The integration tests check that a face-identified player can create, read, update and delete a greeting while a second player's profile is unaffected, that the AR feed carries no face data, that tracking loss freezes expression assist, and that the hub and the game cooperate end to end as separate processes. Two of the integration tests confirm that the tracker's per-frame object list drives the \$1 object recognizer and that person tracks are ignored. On the development laptop (Windows 11, Python 3.12) all 111 tests passed; two image-based gaze tests were skipped because an optional image library was not installed.
+
+The \$1 recognizer was evaluated offline. In a leave-one-out test on the 35 stored skeleton trajectories, the correct class ranked first for all 35; with the 0.75 threshold, 30 were accepted and correct (85.7\%) and five were rejected, all of them jump recordings in which the arms were lowered during the recording. The evaluation uses selected recordings and does not establish performance on unseen participants or continuous video. Ten simulated object tracks with added noise, translation and scaling produced the ten expected labels, which checks the pipeline only. In an end-to-end run with real processes, simulated tracker output of a bottle moved from right to left reached the game as a swipe-left action with a score of 0.999, while a moving person in the same frames produced no action.
+
+Live checks were carried out by one developer on the same laptop. These checks show that the modules work as designed; they are not a user study. Enrolment collected 15 samples in about 16\,s, and the enrolled developer was signed in with a similarity of 0.86. FER+ gave happiness probabilities of 0.60--0.85 for smiles but rated a deliberate frown as neutral (0.86--0.92) with a strained probability of 0.15, which motivated the blendshape tension evidence. With that evidence, a frown produced a tension of 0.45 against a resting level of 0.07, a strained score of 0.90 and the strained state, and the game entered assist mode. A first gaze calibration with the game in a window returned a validation error of 24\% of the screen width; it was labelled poor and the gaze adaptation correctly stayed off.
+
+A final set of live sessions was run with all modules enabled on a 1280$\times$720 webcam. With pose, hand, object, face and gaze models in one sequential loop, the vision process reached only about 4 frames per second during play, and the debug view stuttered accordingly. After capture, display, hand tracking, object tracking and face analysis were moved to separate threads, 18 five-second measurements across menus and play gave 7.7--20.0 processed frames per second (median 11.6), frames were 15--24\,ms old when processed, and the debug view showed the camera at 25--30 frames per second. Three gaze recalibrations were made: two were labelled fair, with validation errors of 9.5\% and 11.0\% of the screen width (183 and 211 canvas pixels), and one returned 85.5\%, was labelled poor and left the adaptation off. In runs with a fair calibration, 73--100\% of the gaze samples were usable, against 10\% in a run that used the poor calibration. In the stranger test, one non-enrolled person stood in front of the camera on the sign-in screen; the module reported an unknown face with a best similarity of 0.26 and nobody was signed in. The enrolled developer was recognised 16 times across seven sessions with similarities of 0.77--0.93. During one session of about 45\,s covering the menus and a run, the \$1 skeleton recognizer accepted 21 actions (8 jumps, 6 squats, 3 leans to the left and 4 to the right) with scores of 0.75--0.98. Attempts were not counted, so missed actions, false activations while standing still and response delay were not measured, and no object action was logged in the live sessions. These measurements come from one developer and one stranger and are not a user study.
+
+\subsection{Discussion}
+The results address the objectives in Section~\ref{sec:intro} only at the level of a working system. For the first objective, the game stayed playable hands-free with every module enabled: jumps, squats and leans were recognised during play once the vision loop was split into parallel threads. In the two logged sessions with all modules running at about 4 frames per second, the \$1 recognizer accepted a single action and no lean, whereas in the session at a median of 11.6 frames per second it accepted 21 actions of all three movement types. Processing rate was therefore the main practical constraint of putting all models on one webcam stream, more than the accuracy of any single model. For the second objective, face sign-in recognised the enrolled developer 16 times across seven sessions and did not sign in the one non-enrolled person, which supports its use for selecting a profile, although error rates were not measured. For the third objective, the gaze adaptation behaved as designed: it stayed off after a poor calibration and ran only after a fair one, and the share of usable samples (73--100\% against 10\%) shows that the calibration check, not the mapping alone, decides whether gaze can be used. The offline \$1 results and the absence of live object actions indicate that object gestures need further work before they can be relied on in play. Whether the adaptive interfaces improve performance or experience for players cannot be concluded from these data; the adaptive and baseline conditions that the game already logs are intended for that comparison.
+
+% =====================================================================
+\section{Limitations}
+\label{sec:limitations}
+
+\textit{Gaze accuracy.} Gaze is estimated from a consumer webcam at play distance, where the eye spans only a few pixels. Iris displacement inside the eye is then small compared with landmark noise, so the estimate depends strongly on head orientation. In the four stored developer calibrations, the mean eye width was 18.9--33.3 camera pixels (21.8 and 23.2 pixels in the two fair calibrations), and the validation errors were 9.5\%, 11.0\%, 23.7\% and 85.5\% of the screen width; these figures come from one person and have not been measured across players. Only coarse areas of interest can therefore be told apart, and individual HUD elements cannot be resolved reliably; accuracy figures for consumer gaze systems are also difficult to compare across studies~\cite{kar2017review}.
+
+\textit{Calibration.} The gaze model is fitted at a single standing position. Lane changes require sideways steps, which move the head away from that position; the confidence term discards such frames instead of correcting them, reducing the number of usable samples. The mapping also assumes that the game window keeps its size and position after calibration, and a change of position calls for recalibration, which adds about 26\,s to a session.
+
+\textit{Lighting and appearance.} Landmark detection is sensitive to illumination, occlusion and eye appearance~\cite{hansen2010eye}. Back-lighting, dim rooms, reflective glasses and narrowed eyes lower confidence or prevent calibration. The same conditions affect face detection and expression estimates, and the colour-based power-up detector shares this sensitivity to light.
+
+\textit{Face identification and expression.} The sign-in thresholds were set from the model's published operating point and a single-person check rather than tuned on a dataset, so false acceptance and false rejection rates for our setting are unknown. A printed photo or screen could be presented to the camera, because no liveness check is performed; face sign-in is therefore suitable for selecting a game profile but not for security. The three expression states are coarse estimates of facial configuration~\cite{barrett2019emotional}, FER+ under-reported frowns in our tests, and the blendshape baseline needs about a minute of play to settle. Concentration, talking or chewing may raise the tension value without any strain.
+
+\textit{Object detection.} Running YOLO alongside the MediaPipe models on the processor can reduce the overall frame rate, which the nano model and reduced input size only partly offset. The COCO vocabulary does not include arbitrary props without fine-tuning, identity switches can occur under occlusion or blur, and a background object held in the upper part of the image could trigger an unintended power-up.
+
+\textit{Recognition, context and AR.} \$P ignores point order, so opposite vertical movements can look alike; AYATLA checks the movement direction to compensate. The \$1 recognizer works on projected 2D paths, so two actions that differ mainly in depth or speed are hard to separate, its object templates are synthetic, and its object results have not yet been measured on live tracks. Hand-sign rules assume the palm faces the camera, and the recorded samples come from few people. The greeting CRUD was verified automatically and with face identification, but a hands-free run with a physical Bluetooth device is still pending. The AR companion runs only in the Unity Editor with a printed marker, and it cannot share the webcam with gesture control.
+
+\textit{Hardware and latency.} Pose, hand, object, face and face-mesh models share one laptop processor in a single process. Adding gaze reduced the vision frame rate by about 7\% in the gaze developer's environment. Run one after another, the models limited vision to about 4 frames per second during play; running them in parallel threads raised this to a median of 11.6, but the rate still falls when face analysis, gaze and object tracking are active together, and slower laptops will reach lower rates. The \$1 skeleton recognizer needs enough samples per movement, so a low frame rate can cause missed actions. Smoothing, hysteresis and dwell times, intended to prevent flicker, also delay adaptation: a short glance may produce no change, and assist mode starts only after several seconds of a sustained strained estimate.
+
+\textit{Design parameters.} Dwell times, opacity levels, the 1.4\,s hazard horizon, the 15\% gaze accuracy threshold, the expression thresholds and the assist factors were chosen by design and informal trials rather than optimised.
+
+\textit{No user study.} No controlled study with users was carried out. The live measurements come from one developer, and one non-enrolled person for the stranger test, on one laptop and one webcam, and attempts were not counted. The effect of the adaptive interfaces on performance, workload and experience is therefore untested, no usability inspection such as a heuristic evaluation~\cite{nielsen1990heuristic} has been reported, and the results cannot be extended to other players, rooms or hardware.
+
+% =====================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+This work aimed to build a hands-free endless runner that combines several perception channels with context awareness and adaptive behaviour, and to examine whether such a system stays usable and responsive. AYATLA brings together body and hand gesture recognition, \$1 action recognition for skeleton and object trajectories, object detection and tracking, Bluetooth and face-based identification, context-dependent content with hands-free CRUD, an AR companion and two adaptive interfaces under a central state hub, all running on one webcam stream. For face identification and expression, we combined a consent-based enrolment and a voting sign-in decision with a cautious expression estimate that fuses a classifier with blendshape tension relative to each player's resting face, and that only eases the pace. For gaze, we contributed a webcam-only pipeline that reuses pose tracking to locate the face, estimates gaze after a short calibration with explicit validation, filters every sample by confidence, records attention heatmaps, and uses gaze only implicitly to declutter the HUD and to redirect attention to approaching obstacles. An arbitration layer keeps the two adaptive systems from conflicting.
+
+The system passed all 111 automated tests, and live sessions showed that all modules can run together on one laptop webcam once the models are processed in parallel threads, raising the vision rate from about 4 to a median of 11.6 frames per second. Face sign-in accepted the enrolled player and rejected a stranger, skeleton actions were recognised during play, and gaze adaptation was enabled only after a fair calibration. These results show that the system works as designed; they do not show that it improves play for users.
+
+Future work should first run a controlled study that compares the adaptive and baseline conditions with several participants and counterbalanced order, together with a heuristic evaluation of the interface. It should also use longer sessions, measure face identification error rates on a larger group, add liveness checks, support gaze recalibration across lanes, compare webcam gaze with a dedicated eye tracker, and allow AR and gesture control to run together with a second camera.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}

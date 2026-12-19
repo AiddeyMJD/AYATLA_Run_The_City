@@ -1,0 +1,24 @@
+{
+  "selected": 1,
+  "cameras": [
+    {
+      "index": 0,
+      "label": "Camera 1",
+      "width": 640,
+      "height": 480
+    },
+    {
+      "index": 1,
+      "label": "Camera 2",
+      "width": 640,
+      "height": 480
+    },
+    {
+      "index": 2,
+      "label": "Camera 3",
+      "width": 1280,
+      "height": 720
+    }
+  ],
+  "updated": "2026-12-19 23:33:09"
+}

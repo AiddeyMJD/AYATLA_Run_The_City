@@ -99,6 +99,12 @@ class HubTests(unittest.TestCase):
         self.relay(self.bluetooth, {"type": "bt_status", "status": "scanning"})
         self.barrier()  # No state changes or echoed gestures should be queued.
 
+    def test_camera_preview_goes_to_the_game_only(self):
+        preview = {"type": "camera_preview", "jpg": "AAAA", "w": 320, "h": 180}
+        self.vision.send(preview)
+        self.assertEqual(self.game.next(), preview)
+        self.barrier()  # bluetooth must not have received the image
+
     def test_guest_clears_user_and_settings_merge(self):
         self.relay(self.bluetooth, {"type": "user", "id": "user_01"})
         self.states(user="user_01")

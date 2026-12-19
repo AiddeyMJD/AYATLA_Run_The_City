@@ -1,0 +1,13 @@
+# Unity generated folders - never commit these
+[Ll]ibrary/
+[Tt]emp/
+[Oo]bj/
+[Bb]uild/
+[Bb]uilds/
+[Ll]ogs/
+[Uu]ser[Ss]ettings/
+*.csproj
+*.sln
+.vs/
+# Vuforia license key lives in Resources/VuforiaConfiguration.asset - keep it OUT of Git
+**/Resources/VuforiaConfiguration.asset*

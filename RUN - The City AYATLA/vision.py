@@ -14,17 +14,25 @@ Hub contract (AYATLA shared contract, host/port from common.py):
       {"type":"calibration","camera":true,"body":true,"hands":false,
        "progress":0.5,"seconds_left":1.5,"done":false}
       {"type":"tracking","status":"lost"}
+      {"type":"gaze","x":0.51,"y":0.63,"conf":0.74,"valid":true}   (gaze.py)
+      {"type":"gaze_calibration",...} / {"type":"gaze_status",...}  (gaze.py)
+  * Incoming {"type":"gaze_command","action":"restart"} restarts the gaze
+    calibration (sent by the game on the GAZE_CALIBRATION screen).
+      {"type":"objects","frame_id":1,"timestamp":...,"image_size":{...},"objects":[...]}
   The exact message envelope/field names are isolated in HubClient.send().
+  YOLO object tracking shares this process's webcam frames (no second camera).
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import math
 import os
 import socket
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 from collections import defaultdict, deque
 from pathlib import Path
@@ -36,6 +44,24 @@ import numpy as np
 from dollarpy import Point, Recognizer, Template
 
 from common import HOST, PORT
+from dollar1_recognizer import SkeletonActionRecognizer
+
+# Phase IV face identification + expression estimate. Runs on the SAME frames
+# (vision stays the only process that opens the webcam).
+try:
+    from face_module import FaceAnalyzer
+except ImportError as _face_import_error:      # keeps the game running without it
+    FaceAnalyzer = None
+    print(f"[vision] face module unavailable: {_face_import_error}")
+try:                                    # gaze tracking (Phase IV); optional
+    from gaze import GazeTracker
+except ImportError as _gaze_error:      # pragma: no cover - reported at start-up
+    GazeTracker = None
+    print(f"[vision] gaze tracking unavailable: {_gaze_error}")
+try:
+    from yolo_tracker import YoloTracker
+except ImportError:
+    YoloTracker = None  # type: ignore[misc, assignment]
 
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATE_DIR = BASE_DIR / "templates"
@@ -66,11 +92,11 @@ def sensitivity_to_stable_frames(sensitivity: float) -> int:
 class SharedState:
     """Thread-safe latest state/settings snapshot."""
 
-    def __init__(self, camera_override: Optional[int] = None):
+    def __init__(self, camera_override: Optional[int] = None, start_camera: int = 0):
         self.lock = threading.RLock()
         self.state = {"context": ""}
         self.settings = {
-            "camera_index": 0,
+            "camera_index": start_camera,
             "gesture_sensitivity": 0.5,
             "hold_time": 1.0,
             "left_handed": False,
@@ -83,11 +109,30 @@ class SharedState:
         else:
             self.camera_override = None
         self.version = 0
+        self.face_commands: Deque[dict] = deque()   # face_enroll start/cancel from the game
+        self.commands: Deque[dict] = deque(maxlen=20)   # gaze_command messages
+
+    def pop_face_commands(self) -> List[dict]:
+        with self.lock:
+            out = list(self.face_commands)
+            self.face_commands.clear()
+            return out
+
+    def pop_commands(self) -> List[dict]:
+        with self.lock:
+            out = list(self.commands)
+            self.commands.clear()
+            return out
 
     def update(self, message: dict) -> None:
         kind = message.get("type")
         with self.lock:
-            if kind == "state":
+            if kind == "face_enroll" and message.get("action") in ("start", "cancel"):
+                self.face_commands.append(dict(message))
+            elif kind == "gaze_command":
+                self.commands.append(message)
+                return
+            elif kind == "state":
                 # Accept either a nested state object or top-level fields.
                 incoming = message.get("state", message)
                 if isinstance(incoming, dict):
@@ -214,6 +259,25 @@ class HubClient:
         self._close_socket()
         if self.thread and self.thread.is_alive():
             self.thread.join(timeout=2.0)
+
+
+PREVIEW_CONTEXTS = ("PLAYING", "PAUSED")
+PREVIEW_WIDTH = 320
+PREVIEW_JPEG_QUALITY = 60
+
+
+def camera_preview_message(frame) -> Optional[dict]:
+    """Mirrored frame -> {"type": "camera_preview", "jpg": base64, "w", "h"} (~8-12 KB)."""
+    h, w = frame.shape[:2]
+    if w <= 0 or h <= 0:
+        return None
+    ph = max(1, int(round(PREVIEW_WIDTH * h / w)))
+    small = cv2.resize(frame, (PREVIEW_WIDTH, ph), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, PREVIEW_JPEG_QUALITY])
+    if not ok:
+        return None
+    return {"type": "camera_preview", "jpg": base64.b64encode(buf.tobytes()).decode("ascii"),
+            "w": PREVIEW_WIDTH, "h": ph}
 
 
 def landmark_xy(landmarks, index: int) -> Optional[Tuple[float, float]]:
@@ -864,6 +928,59 @@ class HandGestureDetector:
         return None
 
 
+class TwoThumbsToggle:
+    """Both thumbs up, held briefly = toggle (used for the lean debug view).
+
+    Fires once per gesture; both hands must drop out of the pose before it can
+    fire again. While the pose is shown (and for a moment after) `suppressing`
+    is True so the single-hand "thumbs_up" gesture (pause) is not sent for it."""
+
+    HOLD = 0.35          # seconds both thumbs must stay up
+    REARM = 0.4          # seconds without the pose before it can fire again
+    SUPPRESS_AFTER = 0.6
+
+    def __init__(self):
+        self.since = None
+        self.fired = False
+        self.last_seen = -1e9
+        self.released_since = None
+
+    def both_thumbs_up(self, hand_results, matcher, aspect) -> bool:
+        if not hand_results or not hand_results.multi_hand_landmarks:
+            return False
+        hands = hand_results.multi_hand_landmarks
+        if len(hands) < 2:
+            return False
+        handed = hand_results.multi_handedness or []
+        for i, hand in enumerate(hands[:2]):
+            label = handed[i].classification[0].label if i < len(handed) else "Right"
+            if classify_hand_sign(hand, label, matcher, aspect)[0] != "thumbs_up":
+                return False
+        return True
+
+    def update(self, hand_results, matcher, aspect, now) -> bool:
+        """True exactly once when the gesture has been held long enough."""
+        if self.both_thumbs_up(hand_results, matcher, aspect):
+            self.last_seen = now
+            self.released_since = None
+            if self.since is None:
+                self.since = now
+            if not self.fired and now - self.since >= self.HOLD:
+                self.fired = True
+                return True
+            return False
+        self.since = None
+        if self.fired:
+            if self.released_since is None:
+                self.released_since = now
+            elif now - self.released_since >= self.REARM:
+                self.fired = False
+        return False
+
+    def suppressing(self, now) -> bool:
+        return now - self.last_seen <= self.SUPPRESS_AFTER
+
+
 def x_pose_by_rules(landmarks) -> bool:
     """Forearms crossed in front of the chest (rule-based)."""
     ids = POSE_LANDMARKS
@@ -1086,25 +1203,332 @@ def draw_zones(frame, zones: ZoneTracker, squat: Optional[SquatLine] = None,
     h, w = frame.shape[:2]
     if squat is not None:
         y = int(SQUAT_LINE * h)
-        below = squat.head is not None and squat.head > SQUAT_LINE
-        up = hands is not None and all(v is not None and v < SQUAT_LINE for v in hands.hands)
+        head = squat.head                        # read once: the vision loop updates these
+        below = head is not None and head > SQUAT_LINE
+        up = hands is not None and all(v is not None and v < SQUAT_LINE for v in list(hands.hands))
         label = "SQUAT / JUMP LINE" + ("  - SQUAT" if below else "") + ("  - JUMP" if up else "")
         color = (107, 107, 255) if (below or up) else (166, 225, 92)
         cv2.line(frame, (0, y), (w, y), color, 2)
         cv2.putText(frame, label, (w - 430, y - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
-    if zones.zone is not None:
+    zone = zones.zone
+    if zone is not None:
         overlay = frame.copy()
-        x0 = zones.zone * w // 3
+        x0 = zone * w // 3
         cv2.rectangle(overlay, (x0, 0), (x0 + w // 3, h), (232, 123, 208), -1)
         cv2.addWeighted(overlay, 0.12, frame, 0.88, 0, frame)
     for i in (1, 2):
         cv2.line(frame, (i * w // 3, 0), (i * w // 3, h), (255, 140, 140), 2)
+    shares = list(zones.shares)
     for i, name in enumerate(("LEFT", "CENTER", "RIGHT")):
-        cv2.putText(frame, f"{name} {zones.shares[i] * 100:.0f}%", (i * w // 3 + 12, h - 16),
+        cv2.putText(frame, f"{name} {shares[i] * 100:.0f}%", (i * w // 3 + 12, h - 16),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (240, 240, 240), 2)
 
 
-def draw_debug(frame, pose_results, hand_results, fps, last_gesture, score, context, body_status=""):
+class LatestFrameReader:
+    """Reads the camera on its own thread and keeps only the NEWEST frame.
+
+    cv2.VideoCapture queues frames; when processing is slower than the camera,
+    a plain cap.read() hands out frames that are already old (added delay).
+    Here read() returns the latest frame, waiting only for one newer than the
+    previous call. Failures are reported like cap.read() so the caller reopens."""
+
+    TIMEOUT = 2.0
+
+    def __init__(self, cap):
+        self.cap = cap
+        self.cond = threading.Condition()
+        self.frame, self.stamp, self.seq = None, 0.0, 0
+        self.last_seq = 0
+        self.failed = False
+        self.running = True
+        self.thread = threading.Thread(target=self._loop, name="camera-reader", daemon=True)
+        self.thread.start()
+
+    def _loop(self):
+        while self.running:
+            ok, frame = self.cap.read()
+            with self.cond:
+                if not ok or frame is None:
+                    self.failed = True
+                    self.cond.notify_all()
+                    return
+                self.frame, self.stamp = frame, time.monotonic()
+                self.seq += 1
+                self.cond.notify_all()
+
+    def read(self):
+        """(ok, frame, capture time) of a frame newer than the last one returned."""
+        with self.cond:
+            if not self.cond.wait_for(lambda: self.seq > self.last_seq or self.failed, self.TIMEOUT):
+                return False, None, 0.0
+            if self.seq <= self.last_seq:
+                return False, None, 0.0
+            self.last_seq = self.seq
+            return True, self.frame, self.stamp
+
+    def wait_newer(self, after_seq: int, timeout: float):
+        """(seq, frame, capture time) once a frame newer than after_seq exists,
+        else None. Independent of read(), so a second consumer can follow along."""
+        with self.cond:
+            if not self.cond.wait_for(lambda: self.seq > after_seq or self.failed or not self.running,
+                                      timeout):
+                return None
+            if self.seq <= after_seq:
+                return None
+            return self.seq, self.frame, self.stamp
+
+    def release(self):
+        with self.cond:
+            self.running = False
+            self.cond.notify_all()
+        self.thread.join(timeout=1.0)
+        self.cap.release()
+
+
+class YoloWorker:
+    """Runs YOLO tracking on its own thread so the gesture loop never waits
+    for it. submit() replaces any frame still waiting (only the newest counts);
+    the worker sends the 'objects' message itself and keeps the latest tracks."""
+
+    TORCH_THREADS = 3       # torch defaults to one thread per core and starves MediaPipe
+
+    def __init__(self, tracker, hub):
+        self.tracker = tracker
+        self.hub = hub
+        try:
+            import torch
+            torch.set_num_threads(self.TORCH_THREADS)
+        except Exception:
+            pass
+        self.cond = threading.Condition()
+        self.pending = None
+        self.objects = []
+        self.reset_requested = False
+        self.running = True
+        self.thread = threading.Thread(target=self._loop, name="yolo", daemon=True)
+        self.thread.start()
+
+    def submit(self, frame, wall_now):
+        with self.cond:
+            self.pending = (frame, wall_now)
+            self.cond.notify()
+
+    def reset(self):
+        """Camera switched: drop waiting work and old tracks."""
+        with self.cond:
+            self.pending = None
+            self.objects = []
+            self.reset_requested = True
+            self.cond.notify()
+
+    def latest(self):
+        with self.cond:
+            return list(self.objects)
+
+    def _loop(self):
+        while True:
+            with self.cond:
+                self.cond.wait_for(lambda: not self.running or self.pending is not None
+                                   or self.reset_requested)
+                if not self.running:
+                    return
+                job, self.pending = self.pending, None
+                do_reset, self.reset_requested = self.reset_requested, False
+            if do_reset:
+                self.tracker.reset()
+            if job is None:
+                continue
+            frame, wall_now = job
+            try:
+                objects = self.tracker.update(frame, time.monotonic())
+            except Exception as exc:          # keep gestures running if YOLO fails
+                print(f"[vision] YOLO error: {exc}")
+                continue
+            with self.cond:
+                if self.reset_requested:      # camera switched while this frame ran
+                    continue
+                self.objects = objects
+            self.hub.send(self.tracker.to_hub_message(objects, frame.shape[1], frame.shape[0], wall_now))
+
+    def close(self):
+        with self.cond:
+            self.running = False
+            self.cond.notify()
+        self.thread.join(timeout=2.0)
+
+
+class FaceWorker:
+    """Face identification / expression (YuNet + SFace or FER+, ~40 ms per
+    analysis) on its own thread, so the gesture loop never waits for it.
+    Enrolment commands run on the same thread as the analysis."""
+
+    def __init__(self, face, hub):
+        self.face = face
+        self.hub = hub
+        self.cond = threading.Condition()
+        self.pending = None
+        self.commands = []
+        self.running = True
+        self.thread = threading.Thread(target=self._loop, name="face", daemon=True)
+        self.thread.start()
+
+    def submit(self, frame, now, context):
+        with self.cond:
+            self.pending = (frame, now, context)
+            self.cond.notify()
+
+    def command(self, cmd):
+        with self.cond:
+            self.commands.append(cmd)
+            self.cond.notify()
+
+    def _loop(self):
+        while True:
+            with self.cond:
+                self.cond.wait_for(lambda: not self.running or self.pending is not None or self.commands)
+                if not self.running:
+                    return
+                job, self.pending = self.pending, None
+                commands, self.commands = self.commands, []
+            try:
+                for cmd in commands:
+                    if cmd.get("action") == "start":
+                        uid = str(cmd.get("user") or "")
+                        if uid:
+                            for m in self.face.start_enrollment(uid, str(cmd.get("name") or uid), job[1] if job else time.monotonic()):
+                                self.hub.send(m)
+                    else:
+                        self.face.cancel_enrollment()
+                if job is not None:
+                    frame, now, context = job
+                    for m in self.face.process(frame, now, context):
+                        self.hub.send(m)
+            except Exception as exc:          # keep gestures running if the face models fail
+                print(f"[vision] face analysis error: {exc}")
+
+    def close(self):
+        with self.cond:
+            self.running = False
+            self.cond.notify()
+        self.thread.join(timeout=2.0)
+
+
+class DebugView:
+    """The debug window on its own thread, at the camera's frame rate.
+
+    The vision loop is slower than the camera (pose + hands + gaze per frame),
+    so drawing there made the window stutter. Here every new camera frame is
+    shown with the newest overlay the loop published (skeleton may trail the
+    image by one vision frame). The same frames feed the game's camera preview."""
+
+    def __init__(self, title, scale, draw_overlay, on_frame=None):
+        self.title = title
+        self.scale = scale
+        self.draw_overlay = draw_overlay
+        self.on_frame = on_frame
+        self.source = None
+        self.overlay = None
+        self.shown = 0
+        self.quit = False
+        self.running = True
+        self.thread = threading.Thread(target=self._loop, name="debug-view", daemon=True)
+        self.thread.start()
+
+    def set_source(self, reader):
+        self.source = reader
+
+    def publish(self, overlay):
+        self.overlay = overlay
+
+    def _loop(self):
+        src, seq = None, 0
+        while self.running:
+            if self.source is not src:
+                src, seq = self.source, 0
+            if src is None:
+                time.sleep(0.05)
+                continue
+            got = src.wait_newer(seq, 0.25)
+            if got is None:
+                if not src.running:
+                    time.sleep(0.05)          # camera closed; wait for the next reader
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    self.quit = True
+                continue
+            seq, frame, _ = got
+            frame = cv2.flip(frame, 1)
+            now = time.monotonic()
+            try:
+                if self.on_frame is not None:
+                    self.on_frame(frame, now)       # before any drawing
+                overlay = self.overlay
+                if overlay is not None:
+                    self.draw_overlay(frame, overlay, now)
+            except Exception as exc:
+                print(f"[vision] debug drawing error: {exc}")
+            fw = frame.shape[1]
+            show_w = max(int(fw * self.scale), min(fw, 640))     # never smaller than 640 px wide
+            if show_w < fw:
+                frame = cv2.resize(frame, (show_w, int(frame.shape[0] * show_w / fw)),
+                                   interpolation=cv2.INTER_LINEAR)
+            cv2.imshow(self.title, frame)
+            self.shown += 1
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                self.quit = True
+        cv2.destroyAllWindows()
+
+    def close(self):
+        self.running = False
+        self.thread.join(timeout=2.0)
+
+
+class PerfReport:
+    """Every few seconds: processed frames per second and the time spent waiting
+    for the camera. A wait near 0 ms while fps is low means frames were already
+    queued, i.e. vision is working on old frames (added delay)."""
+
+    def __init__(self, every: float = 5.0, shown=None):
+        self.every = every
+        self.shown = shown            # () -> frames shown in the debug window so far
+        self.shown_at_start = 0
+        self.start = None
+        self.frames = 0
+        self.wait = 0.0
+        self.age = 0.0
+
+    def frame(self, now: float, wait: float, age: float = 0.0) -> None:
+        if self.start is None:
+            self.start = now
+            self.shown_at_start = self.shown() if self.shown else 0
+            return
+        self.frames += 1
+        self.wait += wait
+        self.age += age
+        if now - self.start >= self.every and self.frames:
+            fps = self.frames / (now - self.start)
+            line = f"[vision] speed: {fps:.1f} fps, camera wait {self.wait / self.frames * 1000:.0f} ms"
+            if self.age:
+                line += f", frame age {self.age / self.frames * 1000:.0f} ms"
+            if self.shown:
+                shown = self.shown()
+                line += f", debug window {(shown - self.shown_at_start) / (now - self.start):.0f} fps"
+                self.shown_at_start = shown
+            print(line)
+            self.start, self.frames, self.wait, self.age = now, 0, 0.0, 0.0
+
+
+def draw_lean_lines(frame, squat: Optional[SquatLine] = None):
+    """Lean debug view: only the blue lane lines and the green squat / jump line."""
+    h, w = frame.shape[:2]
+    for i in (1, 2):
+        cv2.line(frame, (i * w // 3, 0), (i * w // 3, h), (255, 140, 140), 2)
+    if squat is not None:
+        y = int(SQUAT_LINE * h)
+        cv2.line(frame, (0, y), (w, y), (166, 225, 92), 2)
+
+
+def draw_debug(frame, pose_results, hand_results, fps, last_gesture, score, context,
+               body_status="", dollar1_status=""):
     if pose_results and pose_results.pose_landmarks:
         mp.solutions.drawing_utils.draw_landmarks(
             frame, pose_results.pose_landmarks, mp.solutions.pose.POSE_CONNECTIONS
@@ -1121,17 +1545,47 @@ def draw_debug(frame, pose_results, hand_results, fps, last_gesture, score, cont
                 cv2.FONT_HERSHEY_SIMPLEX, 0.55, (240, 240, 240), 1)
     cv2.putText(frame, f"Body: {body_status}", (12, 116),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.55, (240, 240, 240), 1)
+    if dollar1_status:
+        cv2.putText(frame, f"Action: {dollar1_status}", (12, 144),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (232, 123, 208), 1)
 
 
 def main():
     parser = argparse.ArgumentParser(description="Game webcam vision module")
     parser.add_argument("--no-hub", action="store_true", help="print outgoing messages instead of connecting")
     parser.add_argument("--camera", type=int, default=None, help="override settings.camera_index")
+    parser.add_argument("--start-camera", type=int, default=0,
+                        help="camera to open first; unlike --camera, Settings can still change it")
+    parser.add_argument("--preview-fps", type=float, default=10.0,
+                        help="camera images per second for the game's in-run camera view (0 = off)")
+    parser.add_argument("--debug-scale", type=float, default=0.5,
+                        help="size of the debug window relative to the camera image (default 0.5; 1 = full size)")
+    parser.add_argument("--lean-view", action="store_true",
+                        help="start with the lean debug view (only lane lines and the squat/jump line); "
+                             "both thumbs up toggles it while running")
     parser.add_argument("--enable-object", action="store_true", help="enable optional HSV object power-up")
+    parser.add_argument("--no-yolo", action="store_true",
+                        help="disable YOLO26n object detection/tracking (on by default)")
+    parser.add_argument("--yolo-model", default="yolo26n.pt",
+                        help="Ultralytics YOLO weights (default: yolo26n.pt)")
+    parser.add_argument("--yolo-every", type=int, default=1,
+                        help="run YOLO on every Nth frame (2 or 3 if gestures get slow; tracks are kept in between)")
+    parser.add_argument("--no-dollar1", action="store_true",
+                        help="disable Phase IV $1 skeleton action telemetry (type='action')")
+    parser.add_argument("--dollar1-skeleton-templates", type=Path,
+                        default=TEMPLATE_DIR / "dollar1_skeleton.json",
+                        help="path to $1 skeleton templates JSON")
     parser.add_argument("--templates", type=Path, default=TEMPLATE_DIR)
+    parser.add_argument("--no-face", action="store_true", help="turn off face identification")
+    parser.add_argument("--no-expression", action="store_true", help="turn off the facial-expression estimate")
+    parser.add_argument("--no-gaze", action="store_true", help="disable webcam gaze tracking")
+    parser.add_argument("--gaze-every", type=int, default=1,
+                        help="run gaze on every Nth frame while streaming (2 = half the cost)")
+    parser.add_argument("--no-gaze-validation", action="store_true",
+                        help="skip the 4 validation dots after the 9 calibration dots")
     args = parser.parse_args()
 
-    shared = SharedState(camera_override=args.camera)
+    shared = SharedState(camera_override=args.camera, start_camera=max(0, args.start_camera))
     hub = HubClient(shared, enabled=not args.no_hub)
     hub.start()
 
@@ -1145,6 +1599,44 @@ def main():
     hold_detector = HoldXDetector(load_samples(args.templates, ("hold_x",), XPOSE_COORDINATES))
     calibration = CalibrationTracker()
     object_detector = ObjectPowerUpDetector(args.templates) if args.enable_object else None
+    face = None
+    if FaceAnalyzer is not None and not (args.no_face and args.no_expression):
+        face = FaceAnalyzer(enable_identity=not args.no_face, enable_expression=not args.no_expression)
+        for problem in face.problems:
+            print(f"[vision] face: {problem}")
+        print(f"[vision] face identification {'ON' if face.identity_enabled else 'OFF'}, "
+              f"expression estimate {'ON' if face.expression_enabled else 'OFF'}, "
+              f"{len(face.db.users)} enrolled face(s)")
+    face_disabled_sent = False
+    # Gaze uses the SAME camera frame (no second camera stream) and never
+    # sends gesture messages, so it cannot trigger or block a game control.
+    gaze = None
+    if not args.no_gaze and GazeTracker is not None:
+        gaze = GazeTracker(validate=not args.no_gaze_validation, every_n=args.gaze_every)
+        print("[vision] gaze tracking on (Face Mesh + iris)")
+    last_gaze_off_status = 0.0
+
+    yolo_tracker = None
+    yolo_frame_counter = 0
+    preview_hz = max(0.0, args.preview_fps)
+    if not args.no_yolo:
+        if YoloTracker is None:
+            print("[vision] YOLO disabled: yolo_tracker.py / ultralytics not available")
+        else:
+            try:
+                yolo_tracker = YoloTracker(model_name=args.yolo_model)
+                print(f"[vision] YOLO tracking enabled ({yolo_tracker.model_name})")
+            except Exception as exc:
+                print(f"[vision] YOLO disabled: failed to load model ({exc})")
+                yolo_tracker = None
+    yolo_worker = YoloWorker(yolo_tracker, hub) if yolo_tracker is not None else None
+    dollar1_skeleton = (
+        None if args.no_dollar1
+        else SkeletonActionRecognizer(template_path=args.dollar1_skeleton_templates)
+    )
+    if dollar1_skeleton is not None:
+        print(f"[vision] loaded {len(dollar1_skeleton.recognizer.templates)} $1 skeleton templates "
+              f"for {dollar1_skeleton.recognizer.class_names()}")
 
     pose = mp.solutions.pose.Pose(
         static_image_mode=False, model_complexity=1, smooth_landmarks=True,
@@ -1164,7 +1656,46 @@ def main():
     last_score = 0.0
     fps = 0.0
     last_frame_time = time.monotonic()
-    print("[vision] press q in the debug window to quit")
+    perf = PerfReport()
+    debug_scale = min(1.0, max(0.25, args.debug_scale))
+    lean_view = args.lean_view                # debug window: only lane lines + squat/jump line
+    two_thumbs = TwoThumbsToggle()
+    notice_text, notice_until = "", 0.0
+    hands_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hands")
+    face_worker = FaceWorker(face, hub) if face is not None else None
+
+    def send_preview(frame, now):
+        # Small camera image for the game's in-run "where am I standing" view;
+        # only sent while it can be shown.
+        if preview_hz <= 0 or now - preview_clock[0] < 1.0 / preview_hz:
+            return
+        if shared.snapshot()[0].get("context") not in PREVIEW_CONTEXTS:
+            return
+        preview_clock[0] = now
+        preview = camera_preview_message(frame)
+        if preview:
+            hub.send(preview)
+
+    def draw_overlay(frame, ov, now):
+        if ov["lean"]:
+            draw_lean_lines(frame, squat_line)
+        else:
+            draw_zones(frame, zones, squat_line, hands_up)
+            if yolo_tracker is not None:
+                yolo_tracker.draw(frame, ov["objects"])
+            draw_debug(frame, ov["pose"], ov["hands"], ov["fps"], ov["gesture"], ov["score"],
+                       ov["context"], ov["body"], ov["action"])
+            if face is not None:
+                face.draw(frame)
+            if gaze:
+                gaze.draw(frame)
+        if now < ov["notice_until"]:
+            cv2.putText(frame, ov["notice"], (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (40, 230, 40), 2)
+
+    preview_clock = [0.0]
+    debug_view = DebugView("Game Vision Debug (q to quit)", debug_scale, draw_overlay, send_preview)
+    perf.shown = lambda: debug_view.shown
+    print("[vision] press q in the debug window to quit; both thumbs up toggles the lean debug view")
 
     try:
         while True:
@@ -1176,11 +1707,17 @@ def main():
                 # A camera switch invalidates all temporal gesture histories.
                 upper_body.reset()
                 body_detector.history.clear()
+                if dollar1_skeleton is not None:
+                    dollar1_skeleton.reset()
                 hand_detector.candidate, hand_detector.count = None, 0
                 hold_detector.started, hold_detector.fired = None, False
                 calibration.still_since, calibration.previous = None, None
                 if object_detector:
                     object_detector.started, object_detector.sent = None, False
+                if gaze:
+                    gaze.reset_tracking()
+                if yolo_worker is not None:
+                    yolo_worker.reset()
                 last_body_seen = 0.0
                 found_since = None
                 active_camera = requested_camera
@@ -1196,9 +1733,14 @@ def main():
                                   "progress": 0.0, "seconds_left": 3.0, "done": False})
                     time.sleep(1.0)
                     continue
+                cap = LatestFrameReader(cap)
+                debug_view.set_source(cap)
+                print(f"[vision] using camera {active_camera}")
 
-            ok, frame = cap.read()
+            read_started = time.monotonic()
+            ok, frame, captured_at = cap.read()
             now = time.monotonic()
+            perf.frame(now, now - read_started, now - captured_at if ok else 0.0)
             if not ok:
                 print("[vision] camera frame unavailable; reopening")
                 cap.release()
@@ -1208,15 +1750,48 @@ def main():
 
             # Selfie mirror: player's own left/right matches the displayed view.
             frame = cv2.flip(frame, 1)
+
+            # YOLO shares this same frame (no second webcam). Wall-clock time
+            # is used in the hub payload so other modules can align trajectories.
+            wall_now = time.time()
+            # YOLO runs on its own thread (YoloWorker); this loop only hands it
+            # every Nth frame (never drawn on: the debug window draws on its own
+            # copy) and uses the newest finished tracks.
+            tracked_objects = []
+            if yolo_worker is not None:
+                yolo_frame_counter += 1
+                if yolo_frame_counter % max(1, args.yolo_every) == 0:
+                    yolo_worker.submit(frame, wall_now)
+                tracked_objects = yolo_worker.latest()
+
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             rgb.flags.writeable = False
+            # MediaPipe releases the GIL: Hands runs on a second thread while
+            # Pose (and gaze, which needs the Pose result) run here.
+            hands_future = hands_pool.submit(hands.process, rgb)
             pose_results = pose.process(rgb)
-            hand_results = hands.process(rgb)
-            rgb.flags.writeable = True
+            if gaze:
+                for cmd in shared.pop_commands():
+                    gaze.handle_command(cmd, now)
+                # Same frame + the Pose landmarks just computed (face crop).
+                face_pose = pose_results.pose_landmarks.landmark if pose_results.pose_landmarks else None
+                for gaze_msg in gaze.process(rgb, now, state, face_pose):
+                    hub.send(gaze_msg)
+            elif now - last_gaze_off_status >= 2.0:
+                last_gaze_off_status = now
+                hub.send({"type": "gaze_status", "available": False, "calibrated": False})
+            hand_results = hands_future.result()
 
             pose_landmarks = pose_results.pose_landmarks.landmark if pose_results.pose_landmarks else None
             body_seen = pose_landmarks is not None
             hands_seen = bool(hand_results and hand_results.multi_hand_landmarks)
+
+            # Both thumbs up: toggle the lean debug view (works in every context).
+            if two_thumbs.update(hand_results, hand_detector.matcher, frame.shape[1] / frame.shape[0], now):
+                lean_view = not lean_view
+                notice_text = "Lean debug view: ON" if lean_view else "Lean debug view: OFF (full overlays)"
+                notice_until = now + 1.5
+                print(f"[vision] {notice_text}")
 
             if body_seen:
                 last_body_seen = now
@@ -1281,6 +1856,8 @@ def main():
                 hand_match = hand_detector.update(
                     hand_results, bool(settings.get("left_handed", False)), stable_frames, now, aspect
                 )
+                if hand_match == "thumbs_up" and two_thumbs.suppressing(now):
+                    hand_match = None             # two thumbs up is the view toggle, not "pause"
                 if hand_match:
                     last_gesture, last_score = hand_match, 1.0
                     hub.send({"type": "gesture", "gesture": hand_match, "score": 1.0, "repeat": False})
@@ -1299,23 +1876,62 @@ def main():
                         last_gesture, last_score = object_match, 1.0
                         hub.send({"type": "gesture", "gesture": object_match, "score": 1.0, "repeat": False})
 
+                if yolo_tracker is not None and tracked_objects:
+                    yolo_power = yolo_tracker.powerup_gesture(
+                        tracked_objects, frame.shape[0], now
+                    )
+                    if yolo_power:
+                        last_gesture, last_score = yolo_power, 1.0
+                        hub.send({"type": "gesture", "gesture": yolo_power, "score": 1.0, "repeat": False})
+
+                # Phase IV $1 skeleton action recognition (non-interfering:
+                # emits type='action' messages without altering gameplay gestures).
+                if dollar1_skeleton is not None:
+                    d1_result = dollar1_skeleton.update(features, now)
+                    if d1_result is not None and d1_result.accepted:
+                        hub.send(d1_result.to_hub_message())
+
+            # Face identification / expression estimate (rate-limited inside,
+            # runs on the FaceWorker thread).
+            if face_worker is not None:
+                context = str(state.get("context", ""))
+                for cmd in shared.pop_face_commands():
+                    face_worker.command(cmd)
+                if context == "PLAYER_MODE" and not face.identity_enabled and not face_disabled_sent:
+                    hub.send(face.disabled_status())      # game then skips straight to Bluetooth
+                    face_disabled_sent = True
+                elif context != "PLAYER_MODE":
+                    face_disabled_sent = False
+                face_worker.submit(frame, now, context)
+
             dt = max(now - last_frame_time, 1e-6)
             last_frame_time = now
             instantaneous_fps = 1.0 / dt
             fps = instantaneous_fps if fps == 0 else (0.9 * fps + 0.1 * instantaneous_fps)
-            draw_zones(frame, zones, squat_line, hands_up)
-            draw_debug(frame, pose_results, hand_results, fps, last_gesture, last_score,
-                       str(state.get("context", "")), body_detector.status)
-            cv2.imshow("Game Vision Debug (q to quit)", frame)
-            if cv2.waitKey(1) & 0xFF == ord("q"):
+            debug_view.publish({
+                "pose": pose_results, "hands": hand_results, "fps": fps,
+                "gesture": last_gesture, "score": last_score,
+                "context": str(state.get("context", "")), "body": body_detector.status,
+                "action": dollar1_skeleton.status if dollar1_skeleton is not None else "",
+                "objects": tracked_objects, "lean": lean_view,
+                "notice": notice_text, "notice_until": notice_until,
+            })
+            if debug_view.quit:
                 break
 
     finally:
+        debug_view.close()
         if cap is not None:
             cap.release()
+        if yolo_worker is not None:
+            yolo_worker.close()
+        if face_worker is not None:
+            face_worker.close()
+        hands_pool.shutdown(wait=True)
         pose.close()
         hands.close()
-        cv2.destroyAllWindows()
+        if gaze:
+            gaze.close()
         hub.close()
 
 

@@ -1,0 +1,86 @@
+-m unittest -v test_hub test_dollar1
+test_all_commands_and_rule_based_scores (test_hub.HubTests.test_all_commands_and_rule_based_scores) ... ok
+test_calibration_tracking_and_forwarding (test_hub.HubTests.test_calibration_tracking_and_forwarding) ... ok
+test_guest_clears_user_and_settings_merge (test_hub.HubTests.test_guest_clears_user_and_settings_merge) ... ok
+test_malformed_invalid_and_fragmented_input (test_hub.HubTests.test_malformed_invalid_and_fragmented_input) ... Ignoring malformed JSON: Expecting value: line 1 column 1 (char 0)
+Ignoring malformed JSON: Expected a JSON object
+Ignoring malformed JSON: 'utf-8' codec can't decode byte 0xff in position 0: invalid start byte
+[game] Ignoring invalid context
+[game] Ignoring invalid context
+[game] Ignoring invalid settings
+[game] Ignoring invalid settings
+[game] Ignoring invalid settings
+ok
+test_tracking_lost_found_restores_previous_context (test_hub.HubTests.test_tracking_lost_found_restores_previous_context) ... ok
+test_directional_mode_distinguishes_opposite_swipes (test_dollar1.Dollar1AlgorithmTests.test_directional_mode_distinguishes_opposite_swipes) ... ok
+test_golden_section_search_finds_minimum (test_dollar1.Dollar1AlgorithmTests.test_golden_section_search_finds_minimum) ... ok
+test_resample_produces_exact_equidistant_count (test_dollar1.Dollar1AlgorithmTests.test_resample_produces_exact_equidistant_count) ... ok
+test_rotation_invariance_with_classic_dollar1 (test_dollar1.Dollar1AlgorithmTests.test_rotation_invariance_with_classic_dollar1) ... ok
+test_translation_and_scale_normalization (test_dollar1.Dollar1AlgorithmTests.test_translation_and_scale_normalization) ... ok
+test_uniform_scale_preserves_aspect_ratio (test_dollar1.Dollar1AlgorithmTests.test_uniform_scale_preserves_aspect_ratio) ... ok
+test_hub_relays_object_track_and_action_end_to_end (test_dollar1.HubActionRelayTests.test_hub_relays_object_track_and_action_end_to_end) ... ok
+test_interleaved_multi_object_tracking (test_dollar1.ObjectRecognitionTests.test_interleaved_multi_object_tracking) ... ok
+test_parse_single_and_batched_pixel_and_normalized (test_dollar1.ObjectRecognitionTests.test_parse_single_and_batched_pixel_and_normalized) ... ok
+test_pattern_independent_of_object_class (test_dollar1.ObjectRecognitionTests.test_pattern_independent_of_object_class) ... ok
+test_real_recorded_templates_loocv (test_dollar1.SkeletonRecognitionTests.test_real_recorded_templates_loocv) ... ok
+test_skeleton_realtime_buffer_triggers_once_and_resets (test_dollar1.SkeletonRecognitionTests.test_skeleton_realtime_buffer_triggers_once_and_resets) ... ok
+
+----------------------------------------------------------------------
+Ran 17 tests in 0.304s
+
+OK
+[action] loaded 8 $1 object templates: ['obj_check', 'obj_circle_ccw', 'obj_circle_cw', 'obj_swipe_down', 'obj_swipe_left', 'obj_swipe_right', 'obj_swipe_up', 'obj_zigzag']
+[action] -> obj_circle_cw (score=0.998, track_id=7, label=bottle, pts=48->64)
+action_recognizer.py --mode demo-skeleton
+========================================================================
+PART A DEMO: Skeleton-Based $1 Unistroke Action Recognition
+========================================================================
+Loaded 35 real MediaPipe Pose trajectories across ['jump', 'lean_left', 'lean_right', 'squat']
+Config: N=64, size=250.0, rotation_invariant=False, uniform_scale=True, angle_range=+/-15.0 deg, threshold=0.75
+
+--- Pipeline Trace (held-out recording: squat.json sample #0, landmark=nose) ---
+1. Landmark extraction : 31 raw (x, y) points, first=(0.731, -0.493), last=(0.294, 0.529)
+2. Trajectory length   : 1.324 shoulder widths
+3. Resampling (N=64)  : 64 equidistant points
+4. Normalization       : centroid=(-0.0, 0.0), uniform_scale=True, size=250.0
+5. Template matching   : per-class scores = {'squat': 0.9437, 'lean_left': 0.5827, 'lean_right': 0.4572}
+6. Best distance/score : d=9.96, score=0.9437 (threshold=0.75)
+7. Classification      : action='squat', accepted=True
+
+--- Leave-One-Out Cross-Validation (real recorded templates) ---
+Total trajectories evaluated : 35
+Top-1 correct (unthresholded): 35/35 (100.0%)
+Accepted & correct (t=0.75) : 30/35 (85.7%)
+Mean score on correct matches: 0.9226
+
+actual \ pred        jump  lean_left lean_right      squat
+----------------------------------------------------------
+jump                   14          0          0          0
+lean_left               0          7          0          0
+lean_right              0          0          7          0
+squat                   0          0          0          7
+action_recognizer.py --mode demo-object
+========================================================================
+PART B DEMO: Object-Based $1 Unistroke Action Recognition
+========================================================================
+Loaded 8 object templates: ['obj_check', 'obj_circle_ccw', 'obj_circle_cw', 'obj_swipe_down', 'obj_swipe_left', 'obj_swipe_right', 'obj_swipe_up', 'obj_zigzag']
+
+Scenario                                   Track  Expected         Predicted        Score   OK
+------------------------------------------------------------------------------------------------
+Same class 'bottle', CW circle             #1     obj_circle_cw    obj_circle_cw    0.977   PASS
+Same class 'bottle', swipe left            #2     obj_swipe_left   obj_swipe_left   0.973   PASS
+Same class 'bottle', zigzag                #3     obj_zigzag       obj_zigzag       0.968   PASS
+Different class 'sports ball', CW circle   #4     obj_circle_cw    obj_circle_cw    0.977   PASS
+Different class 'cell phone', CW circle    #5     obj_circle_cw    obj_circle_cw    0.955   PASS
+Different class 'cup', checkmark           #6     obj_check        obj_check        0.972   PASS
+Different class 'remote', swipe up         #7     obj_swipe_up     obj_swipe_up     0.983   PASS
+Different class 'book', CCW circle         #8     obj_circle_ccw   obj_circle_ccw   0.972   PASS
+Different class 'bottle', swipe down       #9     obj_swipe_down   obj_swipe_down   0.982   PASS
+Different class 'bottle', swipe right      #10    obj_swipe_right  obj_swipe_right  0.978   PASS
+
+Simulated YOLO object-track demo: 10/10 matched (Gaussian noise sigma=0.008, shifted/scaled).
+Note: These are synthetic simulated tracks demonstrating the pipeline — NOT real YOLO test accuracy.
+replay_tracks.py example_tracks.jsonl --expect obj_circle_cw obj_swipe_left
+{"type": "action", "recognizer": "dollar1", "source": "object", "name": "obj_circle_cw", "score": 0.9976, "distance": 0.43, "threshold": 0.72, "accepted": true, "landmark": null, "track_id": 7, "object_label": "bottle", "raw_points": 48, "resampled_points": 64, "path_length": 1.3812, "duration": 1.551, "timestamp": 1.914}
+{"type": "action", "recognizer": "dollar1", "source": "object", "name": "obj_swipe_left", "score": 0.9988, "distance": 0.219, "threshold": 0.72, "accepted": true, "landmark": null, "track_id": 7, "object_label": "bottle", "raw_points": 32, "resampled_points": 64, "path_length": 0.5, "duration": 1.023, "timestamp": 11.386}
+Accepted: ['obj_circle_cw', 'obj_swipe_left']

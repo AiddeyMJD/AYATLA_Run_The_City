@@ -1,7 +1,8 @@
 # Vision module
 
 ## Files
-- `vision.py`: runtime webcam process, MediaPipe Pose + Hands, DollarPy, hub client.
+- `vision.py`: runtime webcam process, MediaPipe Pose + Hands, DollarPy, hub client, YOLO hooks.
+- `yolo_tracker.py`: YOLO26n object detection + ByteTrack IDs/trajectories (Phase IV).
 - `record_templates.py` (or double-click `Recorder.bat`): the Gesture Recorder app - one window to record samples for every gesture.
 - `templates/*.json`: recorded samples, one file per gesture. The earlier hip-based
   recordings are kept in `templates/old_full_body/` and are not loaded.
@@ -44,8 +45,44 @@ python vision.py
 python vision.py --no-hub
 python vision.py --camera 1
 python vision.py --enable-object
+python vision.py --no-yolo              # disable Phase IV YOLO tracking
+python vision.py --yolo-model yolo26n.pt
 ```
 Press `q` in the debug window to quit. To run the whole system at once, use `run_ayatla.py` / `AYATLA.bat`.
+
+## YOLO object detection and tracking (Phase IV)
+Enabled by default. Uses Ultralytics **YOLO26n** + **ByteTrack** on the **same** webcam frames as MediaPipe (no second camera).
+
+Debug overlay shows: class label, confidence, bounding box, persistent `track_id`, and a short centroid trajectory polyline.
+
+Hub message (forwarded by `hub.py` to all other roles):
+
+```json
+{
+  "type": "objects",
+  "frame_id": 123,
+  "timestamp": 1734370000.12,
+  "image_size": {"w": 1280, "h": 720},
+  "objects": [
+    {
+      "track_id": 3,
+      "class_id": 39,
+      "class_name": "bottle",
+      "confidence": 0.87,
+      "bbox_xyxy": [100, 200, 180, 360],
+      "centroid": [140, 280],
+      "cx_norm": 0.1094,
+      "cy_norm": 0.3889,
+      "bbox_norm": [0.0781, 0.2778, 0.1406, 0.5],
+      "trajectory": [[138, 275], [140, 280]],
+      "trajectory_norm": [[0.1078, 0.3819], [0.1094, 0.3889]],
+      "age_frames": 12
+    }
+  ]
+}
+```
+
+Tracked COCO classes: `person`, `sports ball`, `bottle`, `cup`, `mouse`, `remote`, `keyboard`, `cell phone`, `book`. A stable non-person object in the upper ROI can also emit the existing `object_power_up` gesture.
 
 ## Hub contract
 Uses the AYATLA shared contract (host/port from `common.py`):
@@ -56,8 +93,13 @@ Uses the AYATLA shared contract (host/port from `common.py`):
   - `{"type":"gesture","name":"jump","score":0.8,"repeat":false}`
   - `{"type":"calibration","camera":true,"body":true,"hands":false,"progress":0.4,"seconds_left":1.8,"done":false}`
   - `{"type":"tracking","status":"lost"}` / `found`
+  - `{"type":"objects", ...}` (YOLO tracks; see above)
 
-The wire format is isolated in `HubClient._connect()`, `HubClient._receiver()` and `HubClient.send()`. The camera setting can be overridden with `--camera N`; that override takes precedence over incoming camera settings.
+The wire format is isolated in `HubClient._connect()`, `HubClient._receiver()` and `HubClient.send()`. The camera setting can be overridden with `--camera N`; that override takes precedence over incoming camera settings. `--start-camera N` (used by `run_ayatla.py` after the start-up camera picker) only sets the first camera, so the Settings screen can still switch cameras while the game runs; vision prints `[vision] using camera N` each time it opens one.
+
+While the context is `PLAYING` or `PAUSED`, vision also sends `{"type": "camera_preview", "jpg": <base64 JPEG>, "w": 320, "h": ...}` (the mirrored frame, up to `--preview-fps` per second, default 10, `0` = off). The hub delivers it to the game only and keeps it out of `hub.log`; the game shows it in the live tracking box with the three lane thirds.
+
+Speed: the camera is read on its own thread and vision always processes the newest frame (older queued frames are dropped, so gestures are not delayed). YOLO runs on a separate background thread on every `--yolo-every` frame (launcher default 3, limited to 3 CPU threads) and the gesture loop uses its latest tracks without waiting. The debug window is shown at `--debug-scale` (default 0.5, never narrower than 640 px). Every 5 s vision prints `[vision] speed: X fps, camera wait Y ms, frame age Z ms`.
 
 ## Squat / jump line
 Squats and jumps need no recording. A horizontal line at `SQUAT_LINE` (30%) of the picture height is used for both:
@@ -96,3 +138,10 @@ Lanes need no recording. The camera picture is split into three equal thirds (mi
 - After a body gesture is sent the history is cleared and the next movement has to start from the neutral position, so one movement produces one gesture.
 - dollarpy's `recognize()` inserts resampled points into the template lists it receives, so `vision.py` passes fresh copies of the templates on every call (otherwise they grow and recognition slows down over time). Coordinates are shifted by +10 because dollarpy's scaling step assumes non-negative values.
 - Vision intentionally does not filter by game screen/context except pausing gameplay gestures during calibration. The game remains responsible for deciding the meaning of gesture messages.
+
+## Gaze tracking (Phase IV)
+`vision.py` also runs webcam gaze estimation (`gaze.py`) on the same frame: a Pose-guided face
+crop, Face Mesh with iris landmarks, a 9 + 4 dot calibration shown by the game
+(`GAZE_CALIBRATION`), confidence handling and smoothing. It sends `gaze`, `gaze_calibration` and
+`gaze_status` messages and never sends gestures. `--no-gaze` turns it off, `--gaze-every 2` halves
+its cost. Full description, heatmaps and the adaptive HUD: see `GAZE_README.md`.

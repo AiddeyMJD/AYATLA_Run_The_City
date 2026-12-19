@@ -1,17 +1,25 @@
 """
 run_ayatla.py - start the whole AYATLA system with ONE command.
 
-    python run_ayatla.py                  hub + vision + bluetooth + game
-    python run_ayatla.py --camera 1       pass a camera index to vision
+    python run_ayatla.py                  camera picker, then hub + vision + bluetooth + game
+    python run_ayatla.py --camera 1       start with camera index 1 (no picker)
+    python run_ayatla.py --no-camera-picker   reuse the camera chosen last time
+    python run_ayatla.py --time 21:30     day/night demo: pretend it is 21:30
     python run_ayatla.py --no-bluetooth   skip the Bluetooth process
     python run_ayatla.py --enable-object  turn on the object power-up in vision
     python run_ayatla.py --keys           game also accepts keyboard fakes (testing)
     python run_ayatla.py --verbose        also show MediaPipe / pygame start-up noise
+    python run_ayatla.py --no-gaze        turn webcam gaze tracking off
+    python run_ayatla.py --gaze-adaptation off   record gaze, but no gaze-adaptive UI
+                                          (baseline condition for experiments)
+    python run_ayatla.py --participant P03       label the gaze logs (experiments)
 
 (or double-click AYATLA.bat)
 
 What it does
 ------------
+0. Opens camera_picker.py so the player chooses a camera (keyboard or mouse).
+   The choice is the starting camera; it can be changed later in Settings.
 1. Starts hub.py and waits until it is listening (the hub is the source of
    truth, so everyone else should find it on their first try).
 2. Starts vision.py, bluetooth_id.py and game.py with the same Python.
@@ -28,6 +36,7 @@ Only the standard library is used.
 """
 
 import argparse
+import json
 import os
 import socket
 import subprocess
@@ -39,6 +48,8 @@ from common import HOST, PORT
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(BASE_DIR, "logs")
+CAMERAS_FILE = os.path.join(BASE_DIR, "content", "cameras.json")
+PICKER_CANCELLED = 3       # camera_picker.py exit code when the player cancels
 
 # The project's own virtual environment (.venv) has the pinned MediaPipe that
 # vision.py needs; fall back to the Python running this launcher.
@@ -58,7 +69,8 @@ STOP_TIMEOUT = 3.0         # seconds a process gets to exit before it is killed
 NOISE = ("W0000", "I0000", "WARNING: All log messages before absl",
          "INFO: Created TensorFlow Lite", "WARNING: Logging before InitGoogle",
          "pkg_resources", "from pkg_resources import", "pygame 2.",
-         "Hello from the pygame community", "'type': 'calibration'")
+         "Hello from the pygame community", "'type': 'calibration'",
+         "'type': 'gaze'")
 
 # ANSI colours for the tags (violet / pink accents like the UI).
 COLORS = {"hub": "\033[96m", "vision": "\033[95m", "bt": "\033[94m", "game": "\033[38;5;213m",
@@ -70,6 +82,29 @@ print_lock = threading.Lock()
 def say(tag, text):
     with print_lock:
         print(f"{COLORS.get(tag, '')}[{tag:>6}]{RESET} {text}", flush=True)
+
+
+def saved_camera():
+    """Camera chosen last time (content/cameras.json), or 0."""
+    try:
+        with open(CAMERAS_FILE, encoding="utf-8") as f:
+            selected = json.load(f).get("selected", 0)
+        return selected if isinstance(selected, int) and selected >= 0 else 0
+    except (OSError, ValueError, AttributeError):
+        return 0
+
+
+def pick_camera():
+    """Show camera_picker.py. Returns the chosen index, or None if cancelled."""
+    say("ayatla", "choose a camera in the window that just opened...")
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    code = subprocess.call([PYTHON, "-u", os.path.join(BASE_DIR, "camera_picker.py")],
+                           cwd=BASE_DIR, env=env)
+    if code == PICKER_CANCELLED:
+        return None
+    if code != 0:
+        say("ayatla", f"camera picker failed (code {code}); using the last camera")
+    return saved_camera()
 
 
 def port_in_use():
@@ -142,27 +177,67 @@ class Managed:
 
 def main():
     ap = argparse.ArgumentParser(description="Start the whole AYATLA system")
-    ap.add_argument("--camera", type=int, default=None, help="camera index for vision")
+    ap.add_argument("--camera", type=int, default=None,
+                    help="start with this camera index (skips the camera picker)")
+    ap.add_argument("--no-camera-picker", action="store_true",
+                    help="skip the camera picker and reuse the last chosen camera")
+    ap.add_argument("--lean-view", action="store_true",
+                    help="vision: start with the lean debug window (lane lines + squat/jump line only); "
+                         "both thumbs up toggles it while running")
+    ap.add_argument("--yolo-every", type=int, default=3, metavar="N",
+                    help="vision: run YOLO object tracking on every Nth frame (default 3; "
+                         "1 = every frame, slower). Tracks are kept between runs.")
+    ap.add_argument("--time", default=None, metavar="HH:MM",
+                    help="game: pretend it is this time of day (day/night demo)")
     ap.add_argument("--no-bluetooth", action="store_true", help="do not start bluetooth_id.py")
     ap.add_argument("--enable-object", action="store_true", help="vision: object power-up")
     ap.add_argument("--keys", action="store_true", help="game: keyboard fakes as well")
     ap.add_argument("--verbose", action="store_true", help="show start-up noise too")
+    ap.add_argument("--no-gaze", action="store_true", help="vision: no webcam gaze tracking")
+    ap.add_argument("--gaze-adaptation", choices=("on", "off"), default="on",
+                    help="game: gaze-adaptive HUD on (default) or off (baseline)")
+    ap.add_argument("--participant", default=None, help="game: participant id for gaze logs")
     args = ap.parse_args()
 
     os.system("")                  # turns on ANSI colours in old Windows consoles
     os.makedirs(LOG_DIR, exist_ok=True)
 
-    vision_args = []
+    if port_in_use():
+        say("ayatla", f"WARNING: something already listens on {HOST}:{PORT} "
+                      "(an old hub.py?). Close it, otherwise two hubs fight over the port.")
     if args.camera is not None:
-        vision_args += ["--camera", str(args.camera)]
+        camera = args.camera
+    elif args.no_camera_picker:
+        camera = saved_camera()
+    else:
+        camera = pick_camera()
+        if camera is None:
+            say("ayatla", "camera selection cancelled - AYATLA was not started.")
+            return
+    say("ayatla", f"using Camera {camera + 1} (index {camera}); change it any time in Settings")
+
+    # A start value, not a lock: Settings can still switch the camera later.
+    hub_args = ["--camera", str(camera)]
+    vision_args = ["--start-camera", str(camera), "--yolo-every", str(max(1, args.yolo_every))]
+    if args.lean_view:
+        vision_args.append("--lean-view")
     if args.enable_object:
         vision_args.append("--enable-object")
+    if args.no_gaze:
+        vision_args.append("--no-gaze")
+    game_args = ["--keys"] if args.keys else []
+    game_args += ["--gaze-adaptation", args.gaze_adaptation]
+    if args.participant:
+        game_args += ["--participant", args.participant]
+    if args.time:
+        game_args += ["--time", args.time]
 
-    hub = Managed("hub", "hub.py", ready_text="Listening on", verbose=args.verbose)
+    hub = Managed("hub", "hub.py", hub_args, ready_text="Listening on", verbose=args.verbose)
     clients = [Managed("vision", "vision.py", vision_args, verbose=args.verbose)]
+    clients.append(Managed("action", "action_recognizer.py", ["--mode", "hub"], verbose=args.verbose))
     if not args.no_bluetooth:
         clients.append(Managed("bt", "bluetooth_id.py", verbose=args.verbose))
-    game = Managed("game", "game.py", ["--keys"] if args.keys else [], verbose=args.verbose)
+    game = Managed("game", "game.py", game_args, verbose=args.verbose)
     clients.append(game)
     everyone = [hub] + clients
 
@@ -170,9 +245,6 @@ def main():
     if PYTHON != VENV_PYTHON:
         say("ayatla", "WARNING: no .venv found - using this Python. If vision fails, create it: "
                       "python -m venv .venv  then  .venv\\Scripts\\python -m pip install -r requirements.txt")
-    if port_in_use():
-        say("ayatla", f"WARNING: something already listens on {HOST}:{PORT} "
-                      "(an old hub.py?). Close it, otherwise two hubs fight over the port.")
     hub.start()
     if not hub.ready.wait(HUB_READY_TIMEOUT):
         say("ayatla", "hub did not report ready in time; starting the others anyway "

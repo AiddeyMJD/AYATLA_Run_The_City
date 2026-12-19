@@ -1,17 +1,44 @@
 """AYATLA state authority and TCP relay. Run: python hub.py."""
+import argparse
 import copy
 import logging
 import math
 import socket
 import threading
-from common import HOST, PORT, CONTEXTS, DEFAULT_SETTINGS, send_msg, recv_msgs
+from common import HOST, PORT, CONTEXTS, DEFAULT_SETTINGS, MODES, send_msg, recv_msgs
 
 log = logging.getLogger("ayatla.hub")
-ROLES = ("vision", "bluetooth", "game")
+ROLES = ("vision", "bluetooth", "game", "ar",   # "ar": Unity AR companion (read-only viewer, Lydia)
+         "object_tracker", "action_recognizer")   # Phase IV $1 action recognition (Youssef)
 # bt_register (game -> bluetooth) and bt_devices (bluetooth -> game) are used
 # by the hands-free device registration screen (context BT_REGISTER).
+# Phase IV: face_status / face_enroll / expression (face_module.py via vision)
+# and adaptation (any module -> game's adaptation arbiter).
 FORWARDED = ("gesture", "tracking", "calibration", "mode", "bt_status", "user", "settings",
-             "bt_register", "bt_devices")
+             "bt_register", "bt_devices",
+             "face_status", "face_enroll", "expression",
+             "run_state",   # game -> AR companion: live run snapshot (~10 Hz)
+             # Phase IV gaze tracking: vision -> game (gaze, gaze_calibration,
+             # gaze_status) and game -> vision (gaze_command).
+             "gaze", "gaze_calibration", "gaze_status", "gaze_command",
+             "objects",     # YOLO tracks (Anas) -> Youssef's $1 / Lydia's AR / game
+             # Phase IV $1 actions: object_track (object_tracker -> action_recognizer)
+             # and action (action_recognizer / vision -> game, logs).
+             "object_track", "action")
+# High-rate messages that are forwarded but not written to hub.log (they would
+# flood it): the AR run snapshot (10 Hz), gaze (15 Hz), YOLO objects (every
+# processed frame) and the repeated face/expression updates.
+QUIET_LOG = ("run_state", "gaze", "gaze_status", "gaze_calibration", "objects", "object_track",
+             "camera_preview")
+# Camera images (vision -> game's in-run camera view) go to the game only.
+GAME_ONLY = ("camera_preview",)
+QUIET_WHEN_REPEATED = ("face_status", "expression", "face_enroll")   # repeat=True or enrol progress
+
+
+def quiet_log(message):
+    kind = message.get("type")
+    return kind in QUIET_LOG or (kind in QUIET_WHEN_REPEATED and
+                                 (message.get("repeat") or message.get("action") == "progress"))
 
 
 def valid_setting(key, value):
@@ -77,7 +104,8 @@ class Hub:
             if sock not in self.clients:
                 return
             role = self.clients[sock]
-            log.info("[%s] %s", role or "unregistered", message)
+            if not quiet_log(message):
+                log.info("[%s] %s", role or "unregistered", message)
             kind = message.get("type")
             if role is None:
                 new_role = message.get("role")
@@ -90,6 +118,12 @@ class Hub:
                 self._send(sock, self._state_message())
                 return
 
+            if kind in GAME_ONLY:
+                for other, other_role in list(self.clients.items()):
+                    if other_role == "game" and other is not sock:
+                        self._send(other, message)
+                return
+
             before = copy.deepcopy(self.state)
             if kind == "context":
                 value = message.get("value")
@@ -99,7 +133,7 @@ class Hub:
                 self.state["context"] = value
             elif kind == "mode":
                 value = message.get("value")
-                if value not in ("bluetooth", "guest"):
+                if value not in MODES:
                     return
                 self.state["mode"] = value
                 if value == "guest":
@@ -135,6 +169,11 @@ class Hub:
                     return
             elif kind == "calibration":
                 if self.state["context"] != "CALIBRATION":
+                    return
+            elif kind == "gaze_calibration":
+                # Final results ("done") are always delivered; progress only
+                # while the calibration screen is shown.
+                if self.state["context"] != "GAZE_CALIBRATION" and not message.get("done"):
                     return
             elif kind not in FORWARDED:
                 return
@@ -217,7 +256,13 @@ def main():
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s [%(threadName)s] %(message)s",
                         datefmt="%Y-%m-%d %H:%M:%S")
+    ap = argparse.ArgumentParser(description="AYATLA hub")
+    ap.add_argument("--camera", type=int, default=None,
+                    help="initial settings.camera_index (from the start-up camera picker)")
+    args = ap.parse_args()
     hub = Hub()
+    if args.camera is not None and args.camera >= 0:
+        hub.state["settings"]["camera_index"] = args.camera
     try:
         hub.serve_forever()
     except KeyboardInterrupt:

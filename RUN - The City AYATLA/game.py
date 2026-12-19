@@ -30,16 +30,47 @@ Game.handle_message(). One JSON object per line over TCP (shared contract).
                 {"type":"bt_status","status":"scanning|found|not_found"}
                 {"type":"user","id":"user_01"|null}
                 {"type":"tracking","status":"lost|found"}
+                {"type":"face_status","status":"recognized|unknown|searching|no_face|disabled",
+                 "user":"user_01","name":"Anas","score":0.61}          (Phase IV)
+                {"type":"face_enroll","action":"progress|done|error",...}
+                {"type":"expression","state":"neutral|positive|strained",...}
+  game -> hub   {"type":"mode","value":"face"} + {"type":"user","id":"user_01"}
+                {"type":"face_enroll","action":"start|cancel","user":..,"name":..}
+                {"type":"gaze","x":0.51,"y":0.63,"conf":0.74,"valid":true}   (Phase IV)
+                {"type":"gaze_calibration",...} / {"type":"gaze_status",...}
+  game -> hub   {"type":"gaze_command","action":"restart"}   (GAZE_CALIBRATION)
+
+GAZE (Phase IV, see GAZE_README.md): gaze never triggers an action; it only
+changes how the PLAYING screen is presented (adaptation.py) and is recorded
+for heatmaps (gaze_heatmap.py).  F2 gaze calibration | F3 live heatmap |
+F4 reset heatmap.  --mouse-gaze uses the mouse as a SIMULATED gaze (testing).
+
+DAY / NIGHT: the city sky follows the laptop clock (time_of_day.py): dawn,
+morning, afternoon, evening, night.  --time HH:MM fixes the time for demos;
+F6 previews each phase, then returns to the clock.
+
+CAMERA: run_ayatla.py asks which camera to use (camera_picker.py) and the
+Settings "Camera selection" row switches between the cameras it found
+(content/cameras.json). The camera belongs to this machine, not a profile.
+While PLAYING, vision sends small camera_preview images (hub -> game only);
+the live tracking box shows them with the three lane thirds. Settings row
+"Camera view while playing" turns it off (the avatar figure is shown instead).
 
 KEYS (--no-hub):  1-4 fingers_N | O ok_sign | X hold_x (hold the key) |
   Y thumbs_up (pause) | P open_palm | J jump | S squat | Left/Right lean | E object_power_up |
   T toggle tracking lost | B mode bluetooth | G mode guest |
   U toggle fake user_01 | C skip calibration | F1 key help | F11 fullscreen
+  F fake face recognised (user_01) | M cycle fake expression (neutral/strained/positive)
 """
 
 import argparse
+import base64
+import binascii
 import copy
+import csv
+import io
 import json
+import os
 import math
 import queue
 import random
@@ -51,7 +82,10 @@ from array import array
 
 import pygame
 
+import time_of_day as tod
 from context_manager import ContextManager
+from adaptation import AdaptationArbiter, GazeAdaptation, classify_zone, hud_rects
+from gaze_heatmap import GazeRecorder
 
 # --------------------------------------------------------------------------
 # PROTOCOL (edit here if the shared contract differs)
@@ -59,7 +93,9 @@ from context_manager import ContextManager
 HUB_HOST, HUB_PORT = "127.0.0.1", 5000
 
 CONTEXTS = ["CALIBRATION", "MAIN_MENU", "GESTURE_GUIDE", "PLAYER_MODE", "PLAYING",
-            "PAUSED", "GAME_OVER", "SETTINGS", "QUIT_CONFIRM", "TRACKING_LOST", "BT_REGISTER"]
+            "PAUSED", "GAME_OVER", "SETTINGS", "QUIT_CONFIRM", "TRACKING_LOST", "BT_REGISTER",
+            "FACE_ENROLL", "GAZE_CALIBRATION"]
+IDENTIFIED_MODES = ("bluetooth", "face")      # both load the player's saved profile
 
 
 def msg_bt_register(action, address=None):
@@ -73,6 +109,18 @@ def msg_bt_register(action, address=None):
 def msg_hello():            return {"type": "hello", "role": "game"}
 def msg_context(ctx):       return {"type": "context", "value": ctx}
 def msg_mode(mode):         return {"type": "mode", "value": mode}
+def msg_user(uid):          return {"type": "user", "id": uid}
+
+
+def msg_face_enroll(action, user=None, name=None):
+    """FACE_ENROLL screen -> vision (face_module): start / cancel."""
+    msg = {"type": "face_enroll", "action": action}
+    if user:
+        msg["user"] = user
+    if name:
+        msg["name"] = name
+    return msg
+def msg_gaze_command(a):    return {"type": "gaze_command", "action": a}
 
 
 def msg_settings(settings):
@@ -116,7 +164,7 @@ class NetClient(threading.Thread):
                 self.send(msg_hello())
                 buf = b""
                 while not self._halt.is_set():
-                    data = s.recv(4096)
+                    data = s.recv(65536)
                     if not data:
                         break
                     buf += data
@@ -170,6 +218,9 @@ class LocalHub:
         self.timers = []
         self.calib_t = 0.0
         self.calib_push = 0.0
+        self.fake_expr = "neutral"
+        self.gaze_sim = None          # set by Game for --mouse-gaze: () -> (x, y)
+        self.gaze_cal = None
 
     def start(self):
         self.broadcast()
@@ -192,12 +243,18 @@ class LocalHub:
                 self.state["context"] = ctx
                 if ctx == "CALIBRATION":
                     self.calib_t = 0.0
+                if ctx == "GAZE_CALIBRATION" and self.gaze_sim:
+                    self._start_gaze_cal()
                 self.broadcast()
+        elif t == "gaze_command" and msg.get("action") == "restart" and self.gaze_sim:
+            self._start_gaze_cal()
         elif t == "mode":
             mode = msg.get("value")
             self.state["mode"] = mode
             self.state["user"] = None
-            if mode == "bluetooth":
+            if mode == "face":
+                self.state["bt_status"] = None
+            elif mode == "bluetooth":
                 self.state["bt_status"] = "scanning"
                 self.push({"type": "bt_status", "status": "scanning", "user": None})
                 self.timers.append((time.time() + 1.5, self._bt_result))
@@ -207,6 +264,16 @@ class LocalHub:
         elif t == "settings":
             self.state["settings"] = {k: v for k, v in msg.items() if k != "type"}
             self.broadcast()
+        elif t == "user":
+            self.state["user"] = msg.get("id")
+            self.broadcast()
+        elif t == "face_enroll" and msg.get("action") == "start":
+            # Fake enrolment: progress over ~3 s, then done (nothing is stored).
+            uid, name = msg.get("user"), msg.get("name")
+            for i in range(1, 6):
+                self.timers.append((time.time() + 0.6 * i, lambda i=i: self.push({
+                    "type": "face_enroll", "action": "done" if i == 5 else "progress", "user": uid,
+                    "name": name, "progress": i / 5, "message": "Slowly turn your head"})))
         elif t == "bt_register":
             # Fake nearby devices; registering logs in as "test_player" (not saved).
             if msg.get("action") == "start":
@@ -250,9 +317,39 @@ class LocalHub:
             self.push({"type": "calibration", "progress": 1.0, "seconds_left": 0.0,
                        "camera": True, "body": True, "hands": True, "done": True})
 
+    def _start_gaze_cal(self):
+        """Run the REAL calibration procedure (gaze.GazeCalibrator) on features
+        synthesised from the mouse position - tests the screen and the fit
+        without a camera. Clearly a simulation."""
+        import random as _r
+        from gaze import GazeCalibrator
+        self.gaze_cal = GazeCalibrator(validate=True)
+        self.gaze_cal.start(time.monotonic())
+        self._rng = _r.Random(1)
+
+    def _sim_features(self):
+        x, y = self.gaze_sim()
+        n = self._rng.gauss
+        return {"h": (x - 0.5) * 0.25 + n(0, 0.01), "v": (y - 0.5) * 0.12 + n(0, 0.01),
+                "yaw": (x - 0.5) * 0.1 + n(0, 0.005), "pitch": 0.45 + (y - 0.5) * 0.08 + n(0, 0.005),
+                "face_x": 0.5, "face_y": 0.3, "face_scale": 0.12, "open": 0.3, "eye_px": 14.0}
+
     def toggle_fake_user(self):
         self.fake_user = None if self.fake_user else "user_01"
         return self.fake_user
+
+    def fake_face(self):
+        self.push({"type": "face_status", "status": "recognized", "user": "user_01",
+                   "name": "Anas", "score": 0.61, "repeat": False})
+
+    def cycle_fake_expression(self):
+        order = ("neutral", "strained", "positive")
+        self.fake_expr = order[(order.index(self.fake_expr) + 1) % len(order)]
+        self.push({"type": "expression", "state": self.fake_expr, "confidence": 0.8,
+                   "smoothed": {"positive": 0.0, "neutral": 0.0, "strained": 0.0,
+                                ("strained" if self.fake_expr == "strained" else self.fake_expr): 0.8},
+                   "repeat": False})
+        return self.fake_expr
 
     def tick(self, dt):
         now = time.time()
@@ -260,6 +357,13 @@ class LocalHub:
             if now >= item[0]:
                 self.timers.remove(item)
                 item[1]()
+        if self.gaze_cal is not None and self.state["context"] == "GAZE_CALIBRATION":
+            msg = self.gaze_cal.update(self._sim_features(), 1.0, time.monotonic())
+            if msg:
+                msg["simulated"] = True
+                self.push(msg)
+                if msg.get("done"):
+                    self.gaze_cal = None
         if self.state["context"] == "CALIBRATION":
             self.calib_t += dt
             self.calib_push -= dt
@@ -576,6 +680,10 @@ class Run:
         self.grace = 1.2
         self.events = []
         self.SPAWN_Z = 75.0
+        # Expression-based assist (Phase IV): 0 = off, 1 = full assist. It
+        # eases the pace; it never changes the score multiplier.
+        self.assist_target = 0.0
+        self.assist_level = 0.0
 
     # ---- read-only helpers
     @property
@@ -643,7 +751,7 @@ class Run:
         sp = self.gp["spawn"]
         g = sp["base_gap"] * self.mod.get("gap_mult", 1.0) - sp["gap_shrink_per_100m"] * (self.dist / 100.0)
         g = max(sp["min_gap"], g)
-        return g + self.rng.uniform(0, 4)
+        return (g + self.rng.uniform(0, 4)) * (1.0 + (ASSIST_GAP_MULT - 1.0) * self.assist_level)
 
     def _pick(self, table):
         names = list(table)
@@ -678,8 +786,14 @@ class Run:
             return
         gp = self.gp
         self.t += dt
+        # assist eases in/out linearly over ASSIST_EASE_SECONDS (no sudden jumps)
+        step = dt / ASSIST_EASE_SECONDS
+        if self.assist_level < self.assist_target:
+            self.assist_level = min(self.assist_target, self.assist_level + step)
+        elif self.assist_level > self.assist_target:
+            self.assist_level = max(self.assist_target, self.assist_level - step)
         self.speed = min(gp["max_speed"], gp["base_speed"] + gp["speed_ramp"] * self.t) \
-            * self.mod.get("speed_mult", 1.0)
+            * self.mod.get("speed_mult", 1.0) * (1.0 - (1.0 - ASSIST_SPEED_MULT) * self.assist_level)
         dz = self.speed * dt
         self.dist += dz
         self.score_f += dz * gp["scoring"]["per_meter"] * self.score_mult()
@@ -798,6 +912,37 @@ ZONES = ("zone_left", "zone_center", "zone_right")
 def zone_lane(zone, lanes):
     """zone_left -> first lane, zone_center -> middle lane, zone_right -> last lane."""
     return {"zone_left": 0, "zone_center": lanes // 2, "zone_right": lanes - 1}[zone]
+
+
+# --------------------------------------------------------------------------
+# Phase IV: face login and expression-based adaptation
+# --------------------------------------------------------------------------
+FACE_WAIT_SECONDS = 4.0     # "Sign in with face": wait this long, then fall back to Bluetooth
+ASSIST_SPEED_MULT = 0.85    # assist mode runs at 85 % speed ...
+ASSIST_GAP_MULT = 1.2       # ... with 20 % more space between obstacle rows
+ASSIST_EASE_SECONDS = 2.0   # the change is eased in/out over this time
+ASSIST_MIN_SWITCH = 10.0    # at most one assist on/off change per 10 s
+ADAPT_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "adaptation.csv")
+ADAPT_LOG_FIELDS = ["time", "profile", "context", "source", "slot", "action", "state",
+                    "strained", "positive", "confidence"]
+
+
+# The adaptation arbiter is Abdo's (adaptation.py): one arbiter for gaze AND
+# expression. Expression owns the channels game_pace and encouragement.
+
+
+def log_adaptation(row):
+    """Append one adaptation event to logs/adaptation.csv (for the experiments)."""
+    try:
+        os.makedirs(os.path.dirname(ADAPT_LOG), exist_ok=True)
+        new = not os.path.exists(ADAPT_LOG)
+        with open(ADAPT_LOG, "a", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=ADAPT_LOG_FIELDS)
+            if new:
+                w.writeheader()
+            w.writerow({k: row.get(k, "") for k in ADAPT_LOG_FIELDS})
+    except OSError:
+        pass
 HORIZON, FOOT_Y, LANE_W, Z0 = 300.0, 960.0, 330.0, 9.0
 ROAD_CX = LW / 2
 
@@ -821,6 +966,7 @@ class Game:
         else:
             self.net = NetClient(args.host, args.port, self.inbox)
         self.keys_enabled = args.no_hub or args.keys
+        self.adapt_enabled = not getattr(args, "no_adapt", False)
         self.show_help = args.no_hub
 
         # shared state (mirror of the hub's)
@@ -831,6 +977,11 @@ class Game:
         self.ident = None
         self.profile = self.theme = self.gp = None
         self.active_settings = {}
+        self.camera_index = None            # this machine's camera (hub settings), not per profile
+        self.cameras = self.load_cameras()
+        self.cam_preview = None             # latest camera_preview from vision {"jpg", "at"}
+        self.cam_surface = None             # decoded image of cam_preview["jpg"]
+        self.cam_surface_src = None
         self.run = None
         self.content = {}
         self.refresh_identity(send=False)
@@ -853,7 +1004,16 @@ class Game:
         self.tracking_strong = True
         self.bt_status = None
         self.awaiting_bt = False
+        # Phase IV: face login, enrolment, expression adaptation
+        self.face = {"status": None, "user": None, "name": None, "score": 0.0}
+        self.face_wait_until = None          # waiting for a face match after "Sign in"
+        self.enroll = {"phase": "consent", "progress": 0.0, "message": "", "user": None,
+                       "name": None, "error": None}
+        self.expr = {"state": "neutral", "smoothed": {}, "confidence": 0.0, "at": 0.0}
+        self.assist_on = False
+        self.assist_changed_at = -1e9
         self.draft = {}
+        self.greeting_draft = None
         self.dirty = False
         self.quit_remaining = 3.0
         self.quit_enter = time.time()
@@ -862,9 +1022,47 @@ class Game:
         self.last_result = None
         self.x_held = False
         self.x_timer = 0.0
+        self.ar_next = 0.0                  # next time a run_state is sent to the AR companion
         self.running = True
         self.t = 0.0
         self.skyline = [(i * 150 - 40, 90 + (i * 53) % 150, 150 + (i * 97) % 260) for i in range(15)]
+
+        # Day/night cycle: follows the laptop clock unless --time or F6 says otherwise.
+        self.clock_override = None
+        if getattr(args, "time", None):
+            try:
+                self.clock_override = tod.parse_clock(args.time)
+            except ValueError:
+                print(f"[game] ignoring --time {args.time!r} (expected HH:MM)")
+        self.preview_step = -1               # F6: index into tod.PREVIEW_HOURS, -1 = real clock
+        self.sky_cache = {}
+
+        # ---- gaze (Phase IV): tracking state, adaptation, heatmap recording
+        # getattr defaults: callers (tests, other launchers) that predate the
+        # gaze options still construct a Game with the original behaviour.
+        gaze_adaptation = getattr(args, "gaze_adaptation", "on")
+        self.gaze_enabled = not getattr(args, "no_gaze", False)
+        self.mouse_gaze = getattr(args, "mouse_gaze", False)
+        self.gaze = {"valid": False, "conf": 0.0, "t": 0.0}
+        self.gaze_source = "mouse" if self.mouse_gaze else "webcam"
+        self.gaze_status = {"available": False, "calibrated": False, "quality": "none",
+                            "adapt_ok": False, "validation_error": None, "t": 0.0}
+        if self.mouse_gaze:
+            self.gaze_status.update({"available": True, "calibrated": True, "quality": "simulated",
+                                     "adapt_ok": True, "t": float("inf")})
+            if self.local:
+                self.local.gaze_sim = self.mouse_canvas_pos
+        self.gaze_cal = {"phase": None, "target": None, "index": 0, "total": 0, "progress": 0.0,
+                         "face": False, "result": None}
+        self.gaze_cal_done_at = None
+        self.adapt = AdaptationArbiter()
+        self.gaze_adapt = GazeAdaptation(self.adapt, enabled=(gaze_adaptation == "on"))
+        condition = "adaptive" if gaze_adaptation == "on" else "baseline"
+        self.gaze_rec = GazeRecorder(getattr(args, "participant", None) or "anon", condition)
+        self.last_mouse_gaze = 0.0
+        self.snapshots = {}                 # context -> last frame (heatmap backgrounds)
+        self.show_heatmap = False
+        self.cue_log_run = []
 
     # ------------------------------------------------------------ plumbing
     def send(self, msg):
@@ -912,16 +1110,40 @@ class Game:
                                "camera": bool(m.get("camera")), "body": bool(m.get("body")),
                                "hands": bool(m.get("hands")), "done": bool(m.get("done"))})
             if self.calib["done"] and self.context == "CALIBRATION":
-                self.request("MAIN_MENU")
+                # Body calibration done -> gaze calibration (if vision offers
+                # gaze), otherwise straight to the menu as before.
+                self.request("GAZE_CALIBRATION" if self.gaze_ready() else "MAIN_MENU")
         elif t == "bt_status":
             if m.get("name"):
                 self.bt_name = m["name"]             # names a brand-new profile
             self.on_bt_status(m.get("status"), m.get("user"))
         elif t == "bt_devices":
             self.on_bt_devices(m)
+        elif t == "face_status":
+            self.on_face_status(m)
+        elif t == "face_enroll":
+            self.on_face_enroll(m)
+        elif t == "expression":
+            self.on_expression(m)
+        elif t == "camera_preview":
+            if isinstance(m.get("jpg"), str):
+                self.cam_preview = {"jpg": m["jpg"], "at": time.time()}
         elif t == "tracking":
             st = m.get("status")
             self.tracking_strong = not (m.get("lost") or st in ("lost", "TRACKING_LOST"))
+        elif t == "gaze":
+            if not self.mouse_gaze:
+                self.on_gaze(m)
+        elif t == "gaze_status":
+            if not self.mouse_gaze:
+                self.gaze_status.update({k: m.get(k) for k in
+                                         ("available", "calibrated", "quality", "adapt_ok",
+                                          "validation_error")})
+                self.gaze_status["t"] = time.time()
+                self.gaze_rec.set_calibration(self.gaze_status["quality"],
+                                              self.gaze_status["validation_error"])
+        elif t == "gaze_calibration":
+            self.on_gaze_calibration(m)
         elif t == "_connected":
             self.connected = True
         elif t == "_disconnected":
@@ -931,6 +1153,13 @@ class Game:
         new = {k: v for k, v in new.items() if k != "type"}
         old_ctx = self.context
         self.state.update(new)
+        settings = new.get("settings")
+        cam = settings.get("camera_index") if isinstance(settings, dict) else None
+        if isinstance(cam, int) and not isinstance(cam, bool) and cam != self.camera_index:
+            self.camera_index = cam
+            self.use_machine_camera(self.active_settings)
+            if self.context == "SETTINGS" and not self.dirty:
+                self.use_machine_camera(self.draft)
         if "bt_status" in new and new["bt_status"] != self.bt_status:
             self.on_bt_status(new["bt_status"], None)
         if self.state.get("mode") != "bluetooth":
@@ -944,9 +1173,12 @@ class Game:
 
     def refresh_identity(self, send=True):
         uid = self.state.get("user")
-        if self.state.get("mode") == "bluetooth" and uid and not self.cm.has_profile(uid):
-            # First time this Bluetooth user plays: name the profile after the device.
-            self.cm.create_profile(uid, self.bt_name or uid, persist=self.local is None)
+        mode = self.state.get("mode")
+        if mode in IDENTIFIED_MODES and uid and not self.cm.has_profile(uid):
+            # First time this player plays: name the profile after the device
+            # (Bluetooth) or the name stored with the face template (face).
+            name = self.face.get("name") if mode == "face" else self.bt_name
+            self.cm.create_profile(uid, name or uid, persist=self.local is None)
         ident = self.cm.profile_id(self.state)
         if ident == self.ident:
             return
@@ -956,7 +1188,13 @@ class Game:
         self.theme = Theme(self.cm.get_theme(self.state))
         self.gp = self.cm.get_gameplay(self.state)
         self.active_settings = self.cm.get_settings(self.state)
+        self.use_machine_camera(self.active_settings)       # a login must not switch the camera
+        self.active_settings.setdefault("camera_view", True)  # profiles saved before this option
         self.content = self.cm.get_screen_content(self.state)
+        if self.context == "SETTINGS":
+            self.begin_settings()              # never save a previous player's draft
+            self.focus = 0
+            self.toast = None
         if send and not first:
             self.send(msg_settings(self.active_settings))      # vision uses these
         if self.run is not None and self.run.t < 0.01 and not self.run.over:
@@ -974,6 +1212,130 @@ class Game:
             self.request("PLAYING")
         elif status == "not_found" and self.context != "BT_REGISTER":
             self.awaiting_bt = False
+
+    # ---------------------------------------------- Phase IV: face identity
+    def on_face_status(self, m):
+        self.face = {"status": m.get("status"), "user": m.get("user"), "name": m.get("name"),
+                     "score": float(m.get("score") or 0.0), "message": m.get("message", "")}
+        if self.context != "PLAYER_MODE" or self.face_wait_until is None:
+            return
+        if self.face["status"] == "recognized" and self.face["user"]:
+            self.face_login()
+        elif self.face["status"] == "disabled":
+            self.face_fallback("Face sign-in is not available")
+
+    def face_login(self):
+        """Log in the recognised face: same profile as Bluetooth would load."""
+        uid, name = self.face["user"], self.face.get("name")
+        self.face_wait_until = None
+        self.awaiting_bt = False
+        self.send(msg_mode("face"))
+        self.send(msg_user(uid))
+        self.state.update({"mode": "face", "user": uid})        # until the hub's state arrives
+        self.refresh_identity()
+        self.play("confirm")
+        self.set_toast(f"Welcome back, {self.profile.get('display_name') or name or uid}!",
+                       f"Recognised by face · match {self.face['score']:.2f}", 2.2)
+        self.run = None
+        self.request("PLAYING")
+
+    def face_fallback(self, why):
+        """Face not recognised in time: fall back to Bluetooth (then Guest)."""
+        self.face_wait_until = None
+        self.set_toast(why, "Trying Bluetooth instead…", 2.2)
+        self.do_action("start_bluetooth")
+
+    def new_user_id(self):
+        used = set(self.cm.profiles)
+        try:
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "users.json"),
+                      encoding="utf-8") as f:
+                used |= {u.get("id") for u in json.load(f).get("users", [])}
+        except (OSError, ValueError):
+            pass
+        n = 1
+        while f"user_{n:02d}" in used:
+            n += 1
+        return f"user_{n:02d}"
+
+    def on_face_enroll(self, m):
+        if self.context != "FACE_ENROLL" or m.get("user") != self.enroll["user"]:
+            return
+        action = m.get("action")
+        if action == "progress":
+            self.enroll.update(progress=float(m.get("progress", 0.0)), message=m.get("message", ""))
+        elif action == "error":
+            self.enroll.update(phase="error", error=m.get("message", "Enrolment failed"))
+        elif action == "done":
+            uid, name = self.enroll["user"], self.enroll["name"]
+            self.enroll.update(phase="done", progress=1.0)
+            self.cm.create_profile(uid, name, overwrite=False, persist=self.local is None)
+            self.face = {"status": "recognized", "user": uid, "name": name, "score": 1.0}
+            self.play("save")
+            self.set_toast("Face registered", f"Welcome, {name}! Starting your run…", 2.4)
+            self.send(msg_mode("face"))
+            self.send(msg_user(uid))
+            self.state.update({"mode": "face", "user": uid})
+            self.refresh_identity()
+            self.run = None
+            self.request("PLAYING")
+
+    def start_enrollment(self):
+        """Consent given (OK sign): start collecting face templates."""
+        if self.enroll["phase"] != "consent":
+            return
+        uid = self.state.get("user") if self.state.get("mode") in IDENTIFIED_MODES else None
+        if uid:
+            name = self.profile.get("display_name") or uid      # attach face to the signed-in player
+        else:
+            uid = self.new_user_id()
+            name = f"Player {uid.split('_')[-1].lstrip('0') or '0'}"
+        self.enroll.update(phase="capturing", user=uid, name=name, progress=0.0,
+                           message="Look at the camera", error=None)
+        self.play("confirm")
+        self.send(msg_face_enroll("start", uid, name))
+
+    # ----------------------------------- Phase IV: expression adaptation
+    def on_expression(self, m):
+        self.expr = {"state": m.get("state", "neutral"), "smoothed": m.get("smoothed") or {},
+                     "confidence": float(m.get("confidence") or 0.0), "at": time.time()}
+
+    def expression_allowed(self):
+        return self.adapt_enabled and bool(self.profile.get("expression_adaptation", True))
+
+    def update_adaptation(self, now):
+        """Expression -> Abdo's arbiter (source "emotion"): channel game_pace
+        ("assist"/"normal") and encouragement ("in_the_zone"). Dwell/hysteresis
+        already happened in vision; here: at most one assist change per
+        ASSIST_MIN_SWITCH s, only while playing. While gaze's eyes-on-road
+        safety cue is shown the arbiter DEFERS the pace change until it ends."""
+        r = self.run
+        if self.context != "PLAYING" or r is None or r.over or not self.expression_allowed():
+            return
+        stale = now - self.expr["at"] > 5.0               # no estimate lately -> neutral
+        state = "neutral" if stale else self.expr["state"]
+        want = state == "strained"
+        if want != self.assist_on and now - self.assist_changed_at >= ASSIST_MIN_SWITCH:
+            self.assist_on, self.assist_changed_at = want, now
+            applied = self.adapt.request("emotion", "game_pace", "assist" if want else "normal")
+            if want and applied:
+                self.set_toast("Assist mode", "Easing the pace for a moment", 2.0)
+            self.log_adapt(("assist_on" if want else "assist_off") + ("" if applied else "_deferred"), state)
+        # "In the zone" is a label only: smiling never changes the gameplay.
+        zone = state == "positive" and not self.assist_on
+        if zone and self.adapt.get("encouragement") != "in_the_zone":
+            if self.adapt.request("emotion", "encouragement", "in_the_zone"):
+                self.log_adapt("in_the_zone", state)
+        elif not zone and self.adapt.get("encouragement") == "in_the_zone":
+            self.adapt.clear("emotion", "encouragement")
+        r.assist_target = 1.0 if self.adapt.get("game_pace") == "assist" else 0.0
+
+    def log_adapt(self, action, state):
+        sm = self.expr.get("smoothed") or {}
+        log_adaptation({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "profile": self.ident,
+                        "context": self.context, "source": "expression", "slot": "pace",
+                        "action": action, "state": state, "strained": sm.get("strained", ""),
+                        "positive": sm.get("positive", ""), "confidence": self.expr.get("confidence", "")})
 
     def on_bt_devices(self, m):
         """Messages from the bluetooth process while registering a device."""
@@ -1001,6 +1363,12 @@ class Game:
     # ----------------------------------------------------- screen entry
     def on_enter(self, ctx, old):
         now = time.time()
+        if old and old not in ("TRACKING_LOST", "GAZE_CALIBRATION", "CALIBRATION"):
+            self.snapshots[old] = self.canvas.copy()          # heatmap background
+        if ctx == "GAZE_CALIBRATION":
+            self.gaze_cal.update({"phase": "starting", "target": None, "result": None,
+                                  "index": 0, "progress": 0.0})
+            self.gaze_cal_done_at = None
         self.content = self.cm.get_screen_content(self.state)   # content of the NEW screen
         self.ctx_entered = now
         self.focus = 0
@@ -1009,25 +1377,37 @@ class Game:
             self.run = None
         if old == "BT_REGISTER" and ctx != "TRACKING_LOST" and not self.reg["result"]:
             self.send(msg_bt_register("cancel"))     # left without registering
+        if old == "FACE_ENROLL" and ctx != "TRACKING_LOST" and self.enroll["phase"] == "capturing":
+            self.send(msg_face_enroll("cancel"))     # left before the face was registered
+        if old == "PLAYER_MODE":
+            self.face_wait_until = None
         if ctx == "BT_REGISTER":
             self.reg = {"devices": [], "nearest": None, "status": None, "message": "",
                         "picked": False, "result": None}
             self.awaiting_bt = True                  # log in + start once registered
             self.send(msg_mode("bluetooth"))
             self.send(msg_bt_register("start"))
+        elif ctx == "FACE_ENROLL":
+            if old != "TRACKING_LOST" or self.enroll["phase"] in ("done", "error"):
+                self.enroll = {"phase": "consent", "progress": 0.0, "message": "", "user": None,
+                               "name": None, "error": None}
         elif ctx == "PLAYER_MODE":
             self.bt_status = None
             self.awaiting_bt = False
+            self.face_wait_until = None
         elif ctx == "PLAYING":
             if self.run is None:
                 self.run = Run(self.gp)
+                if self.assist_on:                   # still assisted from the last run
+                    self.run.assist_target = self.run.assist_level = 1.0
+                self.gaze_rec.new_run()               # new heatmap session
+                self.gaze_adapt.reset()
                 if self.zone:                        # start in the lane the player stands in
                     self.run.set_lane(zone_lane(self.zone, self.run.lanes))
             else:
                 self.run.grace = 1.2                 # resume: short "GET READY"
         elif ctx == "SETTINGS":
-            self.draft = copy.deepcopy(self.active_settings)
-            self.dirty = False
+            self.begin_settings()
         elif ctx == "QUIT_CONFIRM":
             self.quit_remaining = self.content["params"]["seconds"]
             self.quit_enter = now
@@ -1086,17 +1466,21 @@ class Game:
         elif action.startswith("focus_") and action[6:].isdigit():
             self.focus_option(int(action[6:]) - 1)
         elif action == "focus_4_cycle":
-            # Settings has 5 rows but only 4 finger counts: fingers_4 focuses
-            # row 4 (camera); showing 4 again moves to row 5 (left-handed),
-            # and again goes back to row 4.
-            self.focus = 4 if self.focus == 3 else 3
-            self.play("select")
+            # Four fingers cycle the remaining settings, including the greeting
+            # for registered players. Guests skip the greeting row.
+            choices = [i for i, o in enumerate(opts) if o.get("finger") == 4
+                       and (o["kind"] != "greeting" or self.ident != "guest")]
+            if choices:
+                index = choices.index(self.focus) + 1 if self.focus in choices else 0
+                self.focus = choices[index % len(choices)]
+                self.play("select")
         elif action == "focus_bluetooth":
             self.focus = 0
             self.play("select")
         elif action == "focus_guest":
             self.focus = 1
             self.bt_status = None
+            self.face_wait_until = None
             self.play("select")
         elif action == "confirm":
             if 0 <= self.focus < len(opts):
@@ -1116,6 +1500,18 @@ class Game:
             self.request("PLAYING")
         elif action == "main_menu":
             self.request("MAIN_MENU")
+        elif action == "start_face":
+            st = self.face.get("status")
+            if st == "recognized" and self.face.get("user"):
+                self.face_login()
+            elif st == "disabled":
+                self.face_fallback("Face sign-in is not available")
+            else:
+                self.face_wait_until = time.time() + FACE_WAIT_SECONDS
+                self.bt_status = None
+                self.play("confirm")
+        elif action == "face_enroll_consent":
+            self.start_enrollment()
         elif action == "start_bluetooth":
             self.bt_status = "scanning"
             self.awaiting_bt = True
@@ -1139,6 +1535,15 @@ class Game:
             self.set_toast("Defaults restored", c["notes"]["reset"], 2.4)
         elif action.startswith("practice:"):
             self.practice(action[9:], gesture)
+        elif action == "gaze_recalibrate":
+            if self.gaze_cal["phase"] in ("done", "failed"):
+                self.play("confirm")
+                self.gaze_cal.update({"phase": "starting", "result": None, "target": None})
+                self.gaze_cal_done_at = None
+                self.send(msg_gaze_command("restart"))
+        elif action == "gaze_continue":
+            self.play("confirm")
+            self.request("MAIN_MENU")
 
     def focus_option(self, idx):
         if 0 <= idx < len(self.content.get("options", [])):
@@ -1204,6 +1609,24 @@ class Game:
                 self.play("hit")
         r.events = []
 
+    def emit_run_state(self, force=False):
+        """Optional feed for the Unity AR companion (role "ar"). ~10 Hz while playing.
+        Read-only: it never changes the game. Everything sits under "data" so
+        other hub clients cannot confuse it with their own fields."""
+        now = time.time()
+        r = self.run
+        if r is None or (not force and now < self.ar_next):
+            return
+        self.ar_next = now + 0.1
+        objs = [{"k": o["k"], "t": o.get("type"), "lane": o["lane"], "z": round(o["z"], 2)}
+                for o in r.objs if not o["dead"] and -2 < o["z"] < 60]
+        self.send({"type": "run_state", "data": {
+            "lanes": r.lanes, "lane": r.lane, "lane_x": round(r.lane_x, 3),
+            "height": round(r.height, 3), "sliding": r.sliding,
+            "score": r.score, "coins": r.coins, "dist": round(r.dist, 1),
+            "speed": round(r.speed, 2), "powerup": r.active, "over": r.over,
+            "grace": r.grace > 0, "objs": objs}})
+
     def finish_run(self):
         r = self.run
         res = self.cm.save_score(self.state, r.score)         # guests: never saved
@@ -1211,6 +1634,7 @@ class Game:
                             "km": r.dist / 1000.0, "guest": self.ident == "guest",
                             "name": self.profile.get("display_name", "")}
         r.reported = True
+        self.export_gaze_run()
         self.request("GAME_OVER")
 
     # ---- gesture guide
@@ -1221,6 +1645,34 @@ class Game:
             self.guide_back_at = time.time() + 0.9        # hold X returns to the menu
 
     # ---- settings
+    def load_cameras(self):
+        """Cameras found by camera_picker.py (content/cameras.json). Without
+        that file, offer the first three indices so the row still works."""
+        try:
+            with open(os.path.join(self.cm.dir, "cameras.json"), encoding="utf-8") as f:
+                found = json.load(f).get("cameras", [])
+            cams = [{"index": c["index"], "label": str(c.get("label") or f"Camera {c['index'] + 1}")}
+                    for c in found if isinstance(c, dict) and isinstance(c.get("index"), int)]
+        except (OSError, ValueError, AttributeError):
+            cams = []
+        return cams or [{"index": i, "label": f"Camera {i + 1}"} for i in range(3)]
+
+    def camera_label(self, index):
+        for c in self.cameras:
+            if c["index"] == index:
+                return c["label"]
+        return f"Camera {index + 1}"
+
+    def use_machine_camera(self, settings):
+        if self.camera_index is not None and isinstance(settings, dict):
+            settings["camera_index"] = self.camera_index
+            settings["camera"] = self.camera_label(self.camera_index)
+
+    def begin_settings(self):
+        self.draft = copy.deepcopy(self.active_settings)
+        self.greeting_draft = self.cm.get_main_menu_greeting(self.state)
+        self.dirty = False
+
     def adjust_setting(self, d):
         opts = self.content["options"]
         if not (0 <= self.focus < len(opts)):
@@ -1237,19 +1689,53 @@ class Game:
             i = (i + d) % len(ch)
             self.draft[key] = ch[i]
             self.draft["camera_index"] = i
+        elif kind == "camera":
+            indices = [c["index"] for c in self.cameras]
+            cur = self.draft.get("camera_index", 0)
+            i = indices.index(cur) if cur in indices else 0
+            self.draft["camera_index"] = indices[(i + d) % len(indices)]
+            self.draft[key] = self.camera_label(self.draft["camera_index"])
         elif kind == "toggle":
             self.draft[key] = d > 0          # lean right = ON, lean left = OFF
+        elif kind == "greeting":
+            if self.ident == "guest":
+                return
+            choices = list(self.cm.main_menu_greeting_styles().values())
+            i = choices.index(self.greeting_draft) if self.greeting_draft in choices else 0
+            self.greeting_draft = choices[(i + d) % len(choices)]
         self.dirty = True
         self.sfx.play("select", self.draft.get("volume", self.vol()))
 
     def save_settings(self):
         n = self.content["notes"]
+        # Vision re-sends held signs. Keep successful CRUD feedback visible
+        # until the player makes another edit or the toast expires.
+        if not self.dirty and self.toast and self.toast["title"].startswith("Greeting "):
+            return
+        previous_greeting = self.cm.get_main_menu_greeting(self.state)
+        greeting_changed = self.ident != "guest" and self.greeting_draft != previous_greeting
+        if self.ident != "guest":
+            if greeting_changed:
+                stored = self.cm.save_settings(self.state, self.draft, menu_greeting=self.greeting_draft)
+            else:
+                stored = self.cm.save_settings(self.state, self.draft)
+            if not stored:
+                self.set_toast("Save failed", n["save_failed"], 3.0)
+                return                     # keep the draft available for retry
+
         self.active_settings = copy.deepcopy(self.draft)
         self.send(msg_settings(self.active_settings))
-        stored = self.cm.save_settings(self.state, self.active_settings)   # Bluetooth only
         self.dirty = False
         self.play("save")
-        self.set_toast("Settings saved", n["saved_profile"] if stored else n["saved_guest"], 2.4)
+        if greeting_changed:
+            if self.greeting_draft is None:
+                self.set_toast("Greeting deleted", n["greeting_deleted"], 3.0)
+            elif previous_greeting is None:
+                self.set_toast("Greeting created", n["greeting_created"], 3.0)
+            else:
+                self.set_toast("Greeting updated", n["greeting_updated"], 3.0)
+        else:
+            self.set_toast("Settings saved", n["saved_guest"] if self.ident == "guest" else n["saved_profile"], 2.4)
 
     def fmt_setting(self, o, v):
         f = o.get("format")
@@ -1257,6 +1743,8 @@ class Game:
             return "Enabled" if v else "Disabled"
         if o["kind"] == "choice":
             return str(v)
+        if o["kind"] == "camera":
+            return self.camera_label(self.draft.get("camera_index", 0))
         if f == "level3":
             return "Low" if v < 0.34 else "Medium" if v < 0.67 else "High"
         if f == "seconds":
@@ -1278,10 +1766,17 @@ class Game:
                     self.inbox.put({"type": "gesture", "gesture": "hold_x", "repeat": True})
         if self.toast and now - self.toast["t0"] > self.toast["dur"]:
             self.toast = None
+        if self.face_wait_until is not None and now >= self.face_wait_until and self.context == "PLAYER_MODE":
+            st = self.face.get("status")
+            why = "Face not recognised" if st == "unknown" else "No face match yet"
+            self.face_fallback(why)
+        self.update_adaptation(now)
         ctx = self.context
+        self.update_gaze(dt)
         if ctx == "PLAYING" and self.run is not None and not self.run.over:
             self.run.update(dt)
             self.consume_run_events()
+            self.emit_run_state(force=self.run.over)
             if self.run.over and not getattr(self.run, "reported", False):
                 self.finish_run()
         elif ctx == "QUIT_CONFIRM":
@@ -1295,6 +1790,9 @@ class Game:
                 self.quit_remaining -= dt
                 if self.quit_remaining <= 0:
                     self.running = False                        # exit the game
+        elif ctx == "GAZE_CALIBRATION" and self.gaze_cal_done_at and now >= self.gaze_cal_done_at:
+            self.gaze_cal_done_at = None
+            self.request("MAIN_MENU")                           # good calibration: continue
         elif ctx == "GESTURE_GUIDE" and self.guide_back_at and now >= self.guide_back_at:
             self.guide_back_at = None
             self.request("MAIN_MENU")
@@ -1310,10 +1808,91 @@ class Game:
                     pygame.display.toggle_fullscreen()
                 elif e.key == pygame.K_F1:
                     self.show_help = not self.show_help
+                elif e.key == pygame.K_F2 and self.gaze_enabled:
+                    self.request("GAZE_CALIBRATION")            # (re)calibrate gaze
+                elif e.key == pygame.K_F3:
+                    self.show_heatmap = not self.show_heatmap   # live heatmap overlay
+                elif e.key == pygame.K_F4:
+                    self.gaze_rec.reset()
+                    self.set_toast("Gaze heatmap reset", "New heatmap session started", 1.5)
+                elif e.key == pygame.K_F6:
+                    self.cycle_time_preview()
                 elif self.keys_enabled:
                     self.fake_key(e.key, True)
             elif e.type == pygame.KEYUP and self.keys_enabled and e.key == pygame.K_x:
                 self.x_held = False
+
+    # ---- day / night
+    def day_hour(self):
+        if self.preview_step >= 0:
+            return tod.PREVIEW_HOURS[self.preview_step]
+        if self.clock_override is not None:
+            return self.clock_override
+        return tod.hour_of()
+
+    def cycle_time_preview(self):
+        """F6: step through dawn, morning, afternoon, evening, night, then back to the clock."""
+        self.preview_step += 1
+        if self.preview_step >= len(tod.PREVIEW_HOURS):
+            self.preview_step = -1
+        hour = self.day_hour()
+        if self.preview_step >= 0:
+            self.set_toast(f"Time of day: {tod.phase(hour)['label']}",
+                           f"Preview at {tod.clock_text(hour)} (F6 = next)", 2.5)
+        else:
+            source = "--time" if self.clock_override is not None else "the laptop clock"
+            self.set_toast(f"Time of day: {tod.phase(hour)['label']}",
+                           f"Following {source} again ({tod.clock_text(hour)})", 2.5)
+
+    def sky_surface(self, w, h, hour):
+        """Sky gradient with sun or moon and stars, cached per 5 minutes of game time."""
+        th = self.theme
+        w, h = int(w), int(h)
+        key = (int(hour * 12), th.bg, th.accent)
+        hit = self.sky_cache.get((w, h))
+        if hit and hit[0] == key:
+            return hit[1]
+        sk = tod.sky(hour, th.bg, mix(th.bg, th.accent, .2))
+        surf = pygame.Surface((w, h))
+        for y in range(h):
+            pygame.draw.line(surf, mix(sk["top"], sk["horizon"], y / max(1, h - 1)), (0, y), (w, y))
+        if sk["stars"] > 0:
+            rng = random.Random(7)
+            for _ in range(w * h // 2600):
+                x, y = rng.randrange(w), rng.randrange(int(h * .8))
+                c = mix(mix(sk["top"], sk["horizon"], y / h), WHITE, sk["stars"] * rng.uniform(.35, .9))
+                pygame.draw.circle(surf, c, (x, y), rng.choice((1, 1, 2)))
+        body = sk["sun"] or sk["moon"]
+        p, elev = body
+        cx, cy = int(w * (.08 + .84 * p)), int(h - 20 - (h - 70) * elev)
+        rad = max(14, h // 9)
+        if sk["sun"]:
+            glow = pygame.Surface((rad * 6, rad * 6), pygame.SRCALPHA)
+            for k in range(6, 0, -1):
+                pygame.draw.circle(glow, (255, 214, 140, 16), (rad * 3, rad * 3), int(rad * (1 + k * .32)))
+            surf.blit(glow, (cx - rad * 3, cy - rad * 3))
+            pygame.draw.circle(surf, mix((255, 236, 170), (255, 150, 90), 1 - min(1, elev * 2.2)), (cx, cy), rad)
+        else:
+            pygame.draw.circle(surf, (236, 236, 250), (cx, cy), rad)
+            behind = mix(sk["top"], sk["horizon"], cy / h)
+            pygame.draw.circle(surf, behind, (cx + rad // 2, cy - rad // 4), rad)   # crescent
+        self.sky_cache[(w, h)] = (key, surf)
+        return surf
+
+    def building_colors(self, sk, base):
+        """Night = theme silhouette; day = hazy blue-grey lit by the sky."""
+        day = mix((54, 62, 96), sk["horizon"], .3)
+        return mix(base, day, sk["light"] * .85)
+
+    def draw_lit_windows(self, s, rect, seed, amount):
+        """Warm windows after dark (amount 0..1)."""
+        if amount <= 0:
+            return
+        col = mix(mix(self.theme.bg, self.theme.accent, .1), (255, 210, 130), amount)
+        for row, y in enumerate(range(rect.y + 18, rect.bottom - 16, 30)):
+            for c, x in enumerate(range(rect.x + 14, rect.right - 20, 24)):
+                if (seed * 7 + row * 3 + c * 5) % 4 == 0:
+                    pygame.draw.rect(s, col, (x, y, 10, 14))
 
     def fake_key(self, key, down):
         if key in GESTURE_KEYS:
@@ -1334,6 +1913,11 @@ class Game:
                 self.set_toast("Fake Bluetooth user", u or "none (device not found)", 1.5)
             elif key == pygame.K_c:
                 self.local.skip_calibration()
+            elif key == pygame.K_f:
+                self.local.fake_face()
+                self.set_toast("Fake face", "user_01 recognised", 1.2)
+            elif key == pygame.K_m:
+                self.set_toast("Fake expression", self.local.cycle_fake_expression(), 1.2)
 
     # --------------------------------------------------------------- main
     def run_loop(self):
@@ -1349,6 +1933,14 @@ class Game:
             self.draw()
         if not self.local:
             self.net.stop()
+        try:
+            if self.context not in ("TRACKING_LOST", "GAZE_CALIBRATION", "CALIBRATION"):
+                self.snapshots[self.context] = self.canvas.copy()
+            for path in self.gaze_rec.export_contexts(self.snapshots):
+                print(f"[game] gaze heatmap saved: {path}")
+        except Exception as exc:                                  # never block quitting
+            print(f"[game] could not export menu heatmaps: {exc}")
+        self.gaze_rec.close()
         pygame.quit()
 
     # ======================================================================
@@ -1363,9 +1955,12 @@ class Game:
             "PLAYING": self.draw_playing, "PAUSED": self.draw_paused,
             "GAME_OVER": self.draw_game_over, "SETTINGS": self.draw_settings,
             "QUIT_CONFIRM": self.draw_quit, "TRACKING_LOST": self.draw_tracking_lost,
-            "BT_REGISTER": self.draw_bt_register,
+            "BT_REGISTER": self.draw_bt_register, "FACE_ENROLL": self.draw_face_enroll,
+            "GAZE_CALIBRATION": self.draw_gaze_calibration,
         }.get(ctx, self.draw_main_menu)
         fn(s)
+        if self.show_heatmap:
+            self.draw_live_heatmap(s)
         self.draw_overlays(s)
         win = pygame.display.get_surface()
         ww, wh = win.get_size()
@@ -1385,9 +1980,9 @@ class Game:
                  anchor="midtop")
         if self.show_help and self.keys_enabled:
             r = pygame.Rect(0, 0, LW, 40)
-            rrect(s, (0, 0, 0, 170), (0, LH - 44, LW, 44), 0)
+            rrect(s, (0, LH - 44, LW, 44), (0, 0, 0, 170), 0)   # (fix: rect/colour were swapped)
             msg = ("NO-HUB TEST  1-4 fingers · O ok · X hold · Y thumbs up (pause) · P palm · J jump · S squat · ←/→ lean · "
-                   "E object · T tracking · B/G mode · U fake user · C skip calib · F1 hide")
+                   "E object · T tracking · B/G mode · U fake user · F face · M expression · C calib · F1 hide")
             text(s, msg, 20, th.muted, (20, LH - 22), "midleft")
         if self.keys_enabled:
             text(s, f"{self.context} · {self.state.get('mode')} · {self.state.get('user')}",
@@ -1483,12 +2078,23 @@ class Game:
         for i, ln in enumerate(c["title"].split("\n")):
             text(s, ln, 150, th.text, (104, 296 + i * 140), bold=True, italic=True)
         text(s, c["subtitle"], 32, th.muted, (112, 610))
+        hour = self.day_hour()
+        sk = tod.sky(hour, th.bg, mix(th.bg, th.accent, .2))
+        night = max(0.0, min(1.0, (0.45 - sk["light"]) / 0.45))
+        box = pygame.Rect(112, 668, 8 * 92 - 8, 272)
+        s.blit(self.sky_surface(box.w, box.h, hour), box.topleft)
         heights = [150, 230, 120, 200, 260, 140, 200, 110]
         for i, hh in enumerate(heights):
-            hh = int(hh * (1 + 0.06 * math.sin(self.t * 1.3 + i)))
+            hh = int(hh * .72 * (1 + 0.06 * math.sin(self.t * 1.3 + i)))
             r = pygame.Rect(112 + i * 92, 940 - hh, 84, hh)
-            rrect(s, r, mix(th.bg, th.accent, 0.10 + 0.04 * (i % 2)), 4, border=th.border)
+            rrect(s, r, self.building_colors(sk, mix(th.bg, th.accent, 0.10 + 0.04 * (i % 2))), 4,
+                  border=self.building_colors(sk, th.border))
+            self.draw_lit_windows(s, r, i, night)
+        pygame.draw.rect(s, th.border, box, 2, border_radius=6)
         pygame.draw.line(s, th.accent, (112, 940), (112 + 8 * 92, 940), 2)
+        ph = tod.phase(hour)
+        pill(s, (box.right - 14, box.y + 14), f"{ph['label'].upper()} · {tod.clock_text(hour)}",
+             WHITE, (*mix(th.bg, (0, 0, 0), .35), 210), size=20, h=40, anchor="topright")
         for i, o in enumerate(c["options"]):
             self.option_card(s, o, i, 1000, 300 + i * 140, 800, 122)
         self.chips(s, c["hints"], 1000, 880)
@@ -1549,7 +2155,22 @@ class Game:
                 text(s, ln, 30, th.muted, (x + 40, 615 + k * 40))
             if o.get("tag"):
                 pill(s, (x + 40, 740), o["tag"], th.accent2, mix(th.bg, th.accent2, .18), size=22, h=46)
-            if i == 0 and self.bt_status == "not_found":
+            fl = c.get("face_labels", {})
+            if i == 0 and self.face_wait_until is not None:
+                text(s, fl.get("waiting", "Looking for your face…"), 26, th.accent, (x + 40, 730), bold=True)
+                a = self.t * 4
+                for k in range(3):
+                    pygame.draw.circle(s, th.accent, (x + 60 + k * 30, 790), 7 + 3 * math.sin(a + k))
+            elif i == 0 and self.face.get("status") == "recognized" and not self.bt_status:
+                nm = self.face.get("name") or self.face.get("user")
+                text(s, fl.get("recognized", "Recognised: {name}").replace("{name}", str(nm)), 28, th.accent,
+                     (x + 40, 720), bold=True)
+                text(s, fl.get("recognized_hint", "OK sign to play as {name}").replace("{name}", str(nm))
+                     + f"  ·  match {self.face['score']:.2f}", 22, th.muted, (x + 40, 760))
+            elif i == 0 and self.face.get("status") == "unknown" and not self.bt_status:
+                for k, ln in enumerate(wrap(fl.get("unknown", ""), 24, 560)):
+                    text(s, ln, 24, th.accent2, (x + 40, 720 + k * 32))
+            elif i == 0 and self.bt_status == "not_found":
                 for k, ln in enumerate(wrap(bt["retry_hint"], 24, 560)):
                     text(s, ln, 24, th.accent2, (x + 40, 720 + k * 32))
             elif i == 0 and self.bt_status == "scanning":
@@ -1627,6 +2248,61 @@ class Game:
                 text(s, lab["registering"], 30, th.accent, (840, 860), bold=True)
         self.chips(s, c["hints"], 960, 900, center=True)
 
+    # ---- FACE ENROL (consent + capture) ---------------------------------
+    def draw_face_enroll(self, s):
+        th, c, e = self.theme, self.content, self.enroll
+        lab = c["labels"]
+        self.frame(s, c["status"])
+        text(s, c["eyebrow"], 24, th.accent, (112, 190), bold=True)
+        text(s, c["title"], 60, th.text, (112, 224), bold=True)
+        # left: consent and privacy notice (always visible)
+        rrect(s, (112, 330, 760, 540), th.panel2, 30, border=th.border)
+        text(s, lab["consent_title"], 30, th.accent, (152, 370), bold=True)
+        y = 420
+        for para in c["consent"]:
+            for ln in wrap(para, 26, 680):
+                text(s, ln, 26, th.muted, (152, y))
+                y += 34
+            y += 14
+        # right: progress ring + status
+        center = (1340, 560)
+        prog = e["progress"] if e["phase"] in ("capturing", "done") else 0.0
+        dot_ring(s, center, 190, prog, th.accent, mix(th.panel, th.bg, .4), n=72, dot=7)
+        draw_icon(s, "person", center[0], center[1] - 20, 120, th.accent, 4)
+        if e["phase"] == "consent":
+            msg, col = lab["ask"], th.text
+        elif e["phase"] == "capturing":
+            msg, col = f"{int(prog * 100)}% · {e['message'] or lab['capturing']}", th.text
+        elif e["phase"] == "done":
+            msg, col = lab["done"].replace("{name}", e["name"] or ""), th.accent
+        else:
+            msg, col = lab["error"].replace("{message}", e["error"] or ""), th.accent2
+        for k, ln in enumerate(wrap(msg, 30, 900)):
+            text(s, ln, 30, col, (center[0], 790 + k * 40), "midtop", bold=True)
+        hints = c["hints"] if e["phase"] == "consent" else [h for h in c["hints"] if h.get("icon") == "x"]
+        self.chips(s, hints, 960, 930, center=True)
+
+    def draw_adaptation_chips(self, s, lh):
+        """Visible label for every active adaptation (expression, gaze, ...)."""
+        th = self.theme
+        if not self.expression_allowed():
+            return
+        x = 1210 if not lh else LW - 1210
+        y = 62
+        act = []
+        if self.adapt.get("game_pace") == "assist":
+            act.append(("Assist on: easing the pace", (120, 200, 255)))      # calm blue
+        if self.adapt.get("encouragement") == "in_the_zone":
+            act.append(("In the zone", th.accent))
+        for label, col in act:
+            pill(s, (x, y), label, col, mix(th.bg, col, .22), size=22, h=44, anchor="midtop")
+            y += 54
+        label = "Expression adaptation on" if not act else f"Estimated expression: {self.expr['state']}"
+        ty = y + 10 if not act else y + 4
+        lw = Fonts.get(18, not act).size(label)[0]
+        rrect(s, (x - lw // 2 - 12, ty - 4, lw + 24, 32), (*mix(th.bg, (0, 0, 0), .4), 200), 16)
+        text(s, label, 18, th.muted, (x, ty), "midtop", bold=not act)
+
     # ---- PLAYING ------------------------------------------------------
     def proj(self, lane_f, z):
         sc = 1.0 / (1.0 + z / Z0)
@@ -1634,14 +2310,22 @@ class Game:
 
     def draw_scene(self, s):
         th, r = self.theme, self.run
-        s.fill(th.bg)
+        hour = self.day_hour()
+        sk = tod.sky(hour, th.bg, mix(th.bg, th.accent, .2))
+        s.fill(mix(th.bg, sk["horizon"], .10 * sk["light"]))
+        s.blit(self.sky_surface(LW, HORIZON + 40, hour), (0, 0))
+        night = max(0.0, min(1.0, (0.45 - sk["light"]) / 0.45))
         sway = (r.lane_x - 1) * -26 if r else 0
         for i, (x, w, h) in enumerate(self.skyline):
             rect = pygame.Rect(x + sway * (0.4 + (i % 3) * 0.3), HORIZON + 40 - h, w, h)
-            rrect(s, rect, mix(th.bg, th.accent, 0.07 + 0.03 * (i % 3)), 4, border=mix(th.bg, th.accent, .16))
-            for k in range(3):
-                pygame.draw.line(s, mix(th.bg, th.accent, .25), (rect.x + 20, rect.y + 30 + k * 34),
-                                 (rect.right - 20, rect.y + 30 + k * 34), 3)
+            body = self.building_colors(sk, mix(th.bg, th.accent, 0.07 + 0.03 * (i % 3)))
+            rrect(s, rect, body, 4, border=self.building_colors(sk, mix(th.bg, th.accent, .16)))
+            if night > 0:
+                self.draw_lit_windows(s, rect, i, night)
+            else:
+                for k in range(3):
+                    pygame.draw.line(s, mix(body, WHITE, .18), (rect.x + 20, rect.y + 30 + k * 34),
+                                     (rect.right - 20, rect.y + 30 + k * 34), 3)
         # road
         left = [self.proj(-0.5, z)[:2] for z in (200, 60, 20, 6, 0, -1.4)]
         right = [self.proj(2.5, z)[:2] for z in (200, 60, 20, 6, 0, -1.4)]
@@ -1707,34 +2391,58 @@ class Game:
             pygame.draw.circle(s, th.accent, (x, y - 70 * sc), rad, max(2, int(4 * sc)))
             draw_icon(s, "object", x, y - 70 * sc, rad * 1.3, th.accent, max(2, int(3 * sc)))
 
-    def hud_box(self, s, x, y, w, h, label, value, hot=False, vsize=52):
+    def hud_box(self, s, x, y, w, h, label, value, hot=False, vsize=52, alpha=1.0, focus=False):
+        """alpha < 1 fades the panel (gaze-adaptive HUD); focus highlights the
+        panel the player is looking at. alpha=1, focus=False = original look."""
         th = self.theme
-        rrect(s, (x, y, w, h), (*mix(th.bg, (0, 0, 0), .4), 235), 22,
-              border=th.accent if hot else th.border, bw=3 if hot else 2)
-        text(s, label, 20, th.accent if hot else th.muted, (x + 26, y + 22), bold=True)
-        text(s, value, vsize, th.text, (x + 26, y + 52), bold=True)
+        target = s
+        if alpha < 0.99 or focus:
+            pad = 8
+            target = pygame.Surface((w + 2 * pad, h + 2 * pad), pygame.SRCALPHA)
+            ox, oy = x - pad, y - pad
+            x, y = pad, pad
+        rrect(target, (x, y, w, h), (*mix(th.bg, (0, 0, 0), .4), 235), 22,
+              border=th.accent if (hot or focus) else th.border, bw=4 if focus else (3 if hot else 2))
+        if focus:
+            pygame.draw.rect(target, th.accent2, (x - 6, y - 6, w + 12, h + 12), width=3, border_radius=26)
+        text(target, label, 20, th.accent if (hot or focus) else th.muted, (x + 26, y + 22), bold=True)
+        text(target, value, vsize, th.text, (x + 26, y + 52), bold=True)
+        if target is not s:
+            target.set_alpha(int(255 * max(0.0, min(1.0, alpha))))
+            s.blit(target, (ox, oy))
 
     def draw_playing(self, s):
         th, r, c = self.theme, self.run, self.content
         self.draw_scene(s)
         if r is None:
             return
+        if r.assist_level > 0.01:                       # cool tint while assist is active
+            tint = pygame.Surface((LW, LH), pygame.SRCALPHA)
+            tint.fill((60, 140, 255, int(28 * r.assist_level)))
+            s.blit(tint, (0, 0))
         L = c["labels"]
         lh = self.active_settings.get("left_handed", False)   # mirror the HUD
 
         def X(x, w):
             return LW - x - w if lh else x
 
-        self.hud_box(s, X(60, 300), 50, 300, 126, L["score"], f"{r.score:,}")
-        self.hud_box(s, X(380, 300), 50, 300, 126, L["distance"], f"{r.dist / 1000:.1f} KM")
-        self.hud_box(s, X(700, 260), 50, 260, 126, L["coins"], f"× {r.coins}")
+        # Gaze-adaptive HUD (default alpha 1 / no focus = the original HUD).
+        clean = getattr(self, "_clean_frame", False)
+        hv = self.adapt.get("hud_visibility", {}) if (self.gaze_adapt_active() and not clean) else {}
+        a, fp = hv.get("alpha", 1.0), hv.get("focus")
+        self.hud_box(s, X(60, 300), 50, 300, 126, L["score"], f"{r.score:,}", alpha=a, focus=fp == "score")
+        self.hud_box(s, X(380, 300), 50, 300, 126, L["distance"], f"{r.dist / 1000:.1f} KM",
+                     alpha=a, focus=fp == "distance")
+        self.hud_box(s, X(700, 260), 50, 260, 126, L["coins"], f"× {r.coins}", alpha=a, focus=fp == "coins")
         if r.active:
             pv = f"{r.powerup_label(r.active)} · {max(0, math.ceil(r.active_left)):02d}s"
         elif r.stored:
             pv = f"{r.powerup_label(r.stored)} · {L['ready']}"
         else:
             pv = L["none"]
-        self.hud_box(s, X(1460, 400), 50, 400, 126, L["powerup"], pv, hot=bool(r.active or r.stored), vsize=44)
+        self.hud_box(s, X(1460, 400), 50, 400, 126, L["powerup"], pv, hot=bool(r.active or r.stored), vsize=44,
+                     alpha=max(a, 0.8) if (r.active or r.stored) else a, focus=fp == "powerup")
+        self.draw_adaptation_chips(s, lh)
         # gesture toast
         bx = X(60, 560)
         if self.toast:
@@ -1742,19 +2450,291 @@ class Game:
             draw_icon(s, "jump", bx + 62, 956, 54, th.accent, 4)
             text(s, self.toast["title"], 34, th.text, (bx + 120, 934), bold=True)
             text(s, self.toast["sub"], 24, th.muted, (bx + 120, 976))
-        # live tracking box (no camera image is available)
-        tx = X(1590, 270)
-        rrect(s, (tx, 700, 270, 312), (*mix(th.bg, (0, 0, 0), .4), 235), 22, border=th.border)
-        text(s, L["live"], 20, th.accent, (tx + 24, 722), bold=True)
-        rrect(s, (tx + 24, 756, 222, 170), mix(th.bg, th.accent, .12), 14)
-        blocky_figure(s, tx + 135, 880, .5, (r.lane_x - 1) * .6, th.avatar, th.accent2)
+        # live tracking box: the player's camera view with the three lanes
+        tx, ty, tw, tbh = hud_rects(lh)["live"]
+        rrect(s, (tx, ty, tw, tbh), (*mix(th.bg, (0, 0, 0), .4), 235), 22, border=th.border)
+        text(s, L["live"], 20, th.accent, (tx + 20, ty + 18), bold=True)
+        view = pygame.Rect(tx + 20, ty + 52, tw - 40, 180)
+        self.draw_camera_view(s, view, r, alpha=a)
         strong = self.tracking_strong
         text(s, L["strong"] if strong else L["lost"], 22, th.accent if strong else th.accent2,
-             (tx + 24, 944), bold=True)
+             (tx + 20, view.bottom + 16), bold=True)
         lg = self.last_gesture[0] if self.last_gesture else "—"
-        text(s, f"Last: {lg}", 20, th.muted, (tx + 24, 976))
+        text(s, f"Last: {lg}", 20, th.muted, (tx + 20, view.bottom + 50))
         if r.grace > 0:
             text(s, L["get_ready"], 96, th.text, (LW // 2, 460), "center", bold=True, italic=True)
+        if clean:
+            return
+        if self.gaze_adapt.cue_visible and self.adapt.get("attention_cue"):
+            self.draw_attention_cue(s)
+        self.draw_gaze_badge(s, tx)
+
+    # ---- GAZE (Phase IV) ----------------------------------------------
+    def mouse_canvas_pos(self):
+        """Mouse position as a normalised canvas point (letterbox aware)."""
+        win = pygame.display.get_surface()
+        ww, wh = win.get_size()
+        sc = min(ww / LW, wh / LH)
+        ox, oy = (ww - LW * sc) / 2, (wh - LH * sc) / 2
+        mx, my = pygame.mouse.get_pos()
+        return ((mx - ox) / (LW * sc), (my - oy) / (LH * sc))
+
+    def gaze_ready(self):
+        """Vision offers gaze (status heard in the last 5 s) and it is not off."""
+        st = self.gaze_status
+        return self.gaze_enabled and bool(st.get("available")) and time.time() - st["t"] < 5.0
+
+    def gaze_adapt_active(self):
+        st = self.gaze_status
+        return (self.gaze_enabled and self.gaze_adapt.enabled and bool(st.get("adapt_ok"))
+                and bool(st.get("calibrated")))
+
+    def on_gaze(self, m):
+        g = {"valid": bool(m.get("valid")), "conf": float(m.get("conf") or 0.0), "t": time.time()}
+        if g["valid"]:
+            g["x"], g["y"] = float(m.get("x", 0.5)), float(m.get("y", 0.5))
+        self.gaze = g
+        if self.context in ("TRACKING_LOST", "GAZE_CALIBRATION", "CALIBRATION"):
+            return
+        lh = self.active_settings.get("left_handed", False)
+        zone = classify_zone(g["x"], g["y"], lh) if g["valid"] else "unknown"
+        if self.context != "PLAYING":
+            zone = "screen" if g["valid"] else "unknown"
+        self.gaze_rec.add(time.time(), self.context, g, zone, self.gaze_adapt.cue is not None,
+                          self.gaze_source)
+
+    def on_gaze_calibration(self, m):
+        gc = self.gaze_cal
+        if m.get("done"):
+            gc.update({"phase": "done" if m.get("ok") else "failed", "result": m, "target": None})
+            if m.get("ok"):
+                err = m.get("validation_error", m.get("cv_error"))
+                self.gaze_rec.set_calibration(m.get("quality"), err)
+                if m.get("simulated") or self.mouse_gaze:
+                    self.gaze_status.update({"calibrated": True, "quality": m.get("quality"),
+                                             "adapt_ok": bool(m.get("adapt_ok")),
+                                             "validation_error": m.get("validation_error")})
+                self.play("save")
+                if self.context == "GAZE_CALIBRATION":
+                    self.gaze_cal_done_at = time.time() + 6.0      # auto-continue
+            else:
+                self.play("hit")
+            return
+        if self.context != "GAZE_CALIBRATION":
+            return
+        if gc.get("index") != m.get("index"):
+            self.play("select")                                    # next dot
+        gc.update({"phase": m.get("phase"), "target": m.get("target"), "index": m.get("index", 0),
+                   "total": m.get("total", 0), "progress": m.get("progress", 0.0),
+                   "face": bool(m.get("face")), "kind": m.get("kind")})
+
+    def update_gaze(self, dt):
+        now = time.time()
+        if self.mouse_gaze and now - self.last_mouse_gaze >= 1 / 15:
+            self.last_mouse_gaze = now
+            x, y = self.mouse_canvas_pos()
+            inside = pygame.mouse.get_focused()
+            self.on_gaze({"type": "gaze", "valid": inside, "conf": 1.0 if inside else 0.0, "x": x, "y": y})
+        if self.gaze.get("valid") and now - self.gaze.get("t", 0) > 0.6:
+            self.gaze = {"valid": False, "conf": 0.0, "t": now}     # stream stopped
+        if self.context == "PLAYING" and self.run is not None and not self.run.over and self.run.grace <= 0:
+            self.gaze_adapt.update(time.monotonic(), self.gaze, self.run,
+                                   self.active_settings.get("left_handed", False),
+                                   allowed=self.gaze_adapt_active(), dt=dt)
+        self.adapt.tick()
+
+    def export_gaze_run(self):
+        """End of a run: heatmap PNG + summary JSON (experiment evidence)."""
+        self.gaze_adapt.finish(time.monotonic(), "crashed" if (self.run and self.run.over) else "run_end")
+        ev = self.gaze_adapt.events
+        lat = [e["returned"] for e in ev if "returned" in e]
+        extra = {
+            "score": self.run.score if self.run else None,
+            "distance_m": round(self.run.dist, 1) if self.run else None,
+            "run_seconds": round(self.run.t, 2) if self.run else None,
+            "adaptation_active": self.gaze_adapt_active(),
+            "attention_cues": len(ev),
+            "attention_cues_shown": sum(1 for e in ev if e.get("shown")),
+            "cue_return_latency_mean_s": round(sum(lat) / len(lat), 3) if lat else None,
+            "cue_outcomes": {o: sum(1 for e in ev if e.get("outcome") == o)
+                             for o in ("returned", "passed", "timeout", "crashed", "run_end")},
+            "cue_events": ev,
+            "adaptation_log": [list(x) for x in self.adapt.log[-300:]],
+        }
+        try:
+            path = self.gaze_rec.export_run(self.clean_playing_frame(), extra)
+            if path:
+                print(f"[game] gaze heatmap saved: {path}")
+        except Exception as exc:                 # export must never break the game
+            print(f"[game] could not export gaze heatmap: {exc}")
+
+    def clean_playing_frame(self):
+        """The PLAYING screen without help bar, cue or heatmap (heatmap background)."""
+        bg = pygame.Surface((LW, LH))
+        self._clean_frame = True
+        try:
+            self.draw_playing(bg)
+        finally:
+            self._clean_frame = False
+        return bg
+
+    def draw_attention_cue(self, s):
+        """Gaze-contingent cue: pulse on the hazard lane + badge at the gaze."""
+        th, cue = self.theme, self.gaze_adapt.cue
+        pulse = 0.5 + 0.5 * math.sin(self.t * 12)
+        lane = cue["lane"]
+        top, bot = self.proj(lane, 22), self.proj(lane, 0.5)
+        poly = [(top[0] - LANE_W * top[2] * .5, top[1]), (top[0] + LANE_W * top[2] * .5, top[1]),
+                (bot[0] + LANE_W * bot[2] * .5, bot[1]), (bot[0] - LANE_W * bot[2] * .5, bot[1])]
+        lay = pygame.Surface((LW, LH), pygame.SRCALPHA)
+        pygame.draw.polygon(lay, (*th.accent2, int(40 + 60 * pulse)), poly)
+        pygame.draw.polygon(lay, (*th.accent2, 230), poly, 5)
+        s.blit(lay, (0, 0))
+        gx, gy = cue["gaze"]
+        bx = int(min(max(gx, 0.12), 0.88) * LW)
+        by = int(min(max(gy, 0.10), 0.80) * LH) + 70
+        r = pill(s, (bx, by), "EYES ON THE ROAD", WHITE, mix(th.bg, th.accent2, .75), size=30, h=62,
+                 anchor="midtop", border=th.accent2)
+        hx = self.proj(lane, 8)[0]
+        pygame.draw.line(s, th.accent2, r.midbottom, (hx, self.proj(lane, 8)[1]), 4)
+
+    def camera_image(self):
+        """Latest camera_preview as a surface, or None if missing / older than 1.5 s."""
+        p = self.cam_preview
+        if not p or time.time() - p["at"] > 1.5:
+            return None
+        if self.cam_surface_src is not p["jpg"]:
+            self.cam_surface_src = p["jpg"]
+            try:
+                data = base64.b64decode(p["jpg"], validate=True)
+                self.cam_surface = pygame.image.load(io.BytesIO(data), "preview.jpg").convert()
+            except (binascii.Error, ValueError, pygame.error):
+                self.cam_surface = None
+        return self.cam_surface
+
+    def draw_camera_view(self, s, view, r, alpha=1.0):
+        """Mirrored camera image split into the three lanes vision uses
+        (left / middle / right third), with the player's current third lit.
+        Without an image (setting off, no vision) the old avatar figure is shown."""
+        th = self.theme
+        rrect(s, view, mix(th.bg, th.accent, .12), 14)
+        img = self.camera_image() if self.active_settings.get("camera_view", True) else None
+        if img is None:
+            blocky_figure(s, view.centerx, view.bottom - 40, .5, (r.lane_x - 1) * .6, th.avatar, th.accent2)
+            return
+        iw, ih = img.get_size()
+        sc = min(view.w / iw, view.h / ih)
+        pic = pygame.transform.smoothscale(img, (max(1, int(iw * sc)), max(1, int(ih * sc))))
+        area = pic.get_rect(center=view.center)
+        pic.set_alpha(int(255 * max(0.35, alpha)))
+        s.blit(pic, area)
+        zone = {"zone_left": 0, "zone_center": 1, "zone_right": 2}.get(self.zone)
+        if zone is None:
+            zone = max(0, min(2, int(round(r.lane_x))))
+        third = area.w / 3
+        hl = pygame.Surface((int(third), area.h), pygame.SRCALPHA)
+        hl.fill((*th.accent, 60))
+        s.blit(hl, (area.x + int(zone * third), area.y))
+        pygame.draw.rect(s, th.accent, (area.x + int(zone * third), area.y, int(third), area.h), 3)
+        for k in (1, 2):
+            x = area.x + int(k * third)
+            pygame.draw.line(s, WHITE, (x, area.y), (x, area.bottom - 1), 2)
+        for k, lab in enumerate(("L", "M", "R")):
+            text(s, lab, 18, WHITE if k == zone else th.muted,
+                 (area.x + int((k + .5) * third), area.bottom - 6), "midbottom", bold=True)
+
+    def draw_gaze_badge(self, s, tx):
+        """Short gaze status in the live tracking box header (no coordinates)."""
+        if not self.gaze_enabled or not self.gaze_status.get("available"):
+            return
+        th = self.theme
+        if not self.gaze_status.get("calibrated"):
+            label, col = "GAZE: CALIBRATE (F2)", th.muted
+        elif not self.gaze_adapt_active():
+            label, col = "GAZE: RECORDING", th.muted
+        elif self.gaze.get("valid"):
+            label, col = "GAZE: ADAPTIVE", th.accent
+        else:
+            label, col = "GAZE: SEARCHING", th.muted
+        _, ty, tw, th_ = hud_rects()["live"]
+        text(s, label, 15, col, (tx + tw - 20, ty + th_ - 26), "topright", bold=True)   # beside "Last: ..."
+
+    def draw_live_heatmap(self, s):
+        """F3: live heatmap of the current run (or screen) for demonstrations."""
+        from gaze_heatmap import density, colormap, sigma_for
+        import numpy as np
+        if self.context == "PLAYING":
+            samples = self.gaze_rec.run_samples
+        else:
+            samples = self.gaze_rec.context_samples.get(self.context, [])
+        now = time.time()
+        if getattr(self, "_hm_cache_t", 0) < now - 0.5:         # recompute twice a second
+            self._hm_cache_t = now
+            d = density(samples[-3000:], sigma_for(self.gaze_rec.calib_error))
+            if d.any():
+                layer = pygame.Surface((d.shape[1], d.shape[0]), pygame.SRCALPHA)
+                pygame.surfarray.pixels3d(layer)[:] = colormap(d).transpose(1, 0, 2)
+                al = (np.clip(d * 1.4, 0, 1) * 170).astype(np.uint8)
+                al[d < 0.04] = 0
+                pygame.surfarray.pixels_alpha(layer)[:] = al.T
+                self._hm_cache = pygame.transform.smoothscale(layer, (LW, LH))
+            else:
+                self._hm_cache = None
+        if getattr(self, "_hm_cache", None) is not None:
+            s.blit(self._hm_cache, (0, 0))
+        g = self.gaze
+        if g.get("valid"):
+            pygame.draw.circle(s, (255, 255, 255), (int(g["x"] * LW), int(g["y"] * LH)), 18, 3)
+        sim = " (SIMULATED: mouse)" if self.mouse_gaze else ""
+        pill(s, (LW // 2, 1000), f"LIVE GAZE HEATMAP{sim} · F3 hide · F4 reset", WHITE,
+             (0, 0, 0, 200), size=22, h=44, anchor="midtop")
+
+    def draw_gaze_calibration(self, s):
+        th, c, gc = self.theme, self.content, self.gaze_cal
+        s.fill(mix(th.bg, (0, 0, 0), .3))
+        phase = gc.get("phase")
+        if phase in ("settle", "collect") and gc.get("target"):
+            tx, ty = int(gc["target"][0] * LW), int(gc["target"][1] * LH)
+            prog = gc.get("progress", 0.0)
+            if phase == "settle":                     # ring shrinks onto the dot
+                rad = int(70 - 46 * min(1.0, prog * 1.8))
+                pygame.draw.circle(s, th.accent, (tx, ty), rad, 4)
+            else:
+                pygame.draw.circle(s, th.accent2, (tx, ty), 26)
+            pygame.draw.circle(s, WHITE, (tx, ty), 7)
+            tag = "VALIDATION" if gc.get("kind") == "validate" else "CALIBRATION"
+            text(s, f"{tag} · DOT {min(gc['index'] + 1, gc['total'])} OF {gc['total']}", 24, th.muted,
+                 (LW // 2, LH // 2 + 200 if ty < LH * 0.7 else LH // 2 - 230), "center", bold=True)
+            if not gc.get("face"):
+                text(s, c["labels"]["no_face"], 30, th.accent2, (LW // 2, LH // 2 + 250), "center", bold=True)
+            return
+        # intro / result panel
+        rrect(s, (360, 220, 1200, 640), th.panel, 36, border=th.border)
+        text(s, c["eyebrow"], 24, th.accent, (440, 280), bold=True)
+        res = gc.get("result")
+        if phase in ("done", "failed") and res:
+            if res.get("ok"):
+                title = c["labels"]["done_title"]
+                err = res.get("validation_error", res.get("cv_error"))
+                sub = c["labels"]["done_sub"].format(quality=res.get("quality", "?").upper(),
+                                                     err=f"{err * 100:.0f}", px=res.get("error_px", "?"))
+                note = c["labels"]["adapt_on"] if res.get("adapt_ok") else c["labels"]["adapt_off"]
+            else:
+                title, sub, note = c["labels"]["failed_title"], res.get("reason", ""), c["labels"]["failed_sub"]
+            text(s, title, 60, th.text, (440, 320), bold=True)
+            for i, ln in enumerate(wrap(sub, 32, 1040)):
+                text(s, ln, 32, th.muted, (440, 420 + i * 42))
+            for i, ln in enumerate(wrap(note, 26, 1040)):
+                text(s, ln, 26, th.accent if res.get("adapt_ok") else th.accent2, (440, 540 + i * 36))
+            if self.gaze_cal_done_at:
+                left = max(0, int(self.gaze_cal_done_at - time.time()) + 1)
+                text(s, c["labels"]["continue_in"].format(s=left), 24, th.dim, (440, 700), bold=True)
+            self.chips(s, c["hints"], LW // 2, 780, center=True)
+        else:
+            text(s, c["title"], 56, th.text, (440, 320), bold=True)
+            for i, ln in enumerate(wrap(c["subtitle"], 32, 1040)):
+                text(s, ln, 32, th.muted, (440, 420 + i * 44))
+            text(s, c["labels"]["starting"], 26, th.accent, (440, 640), bold=True)
 
     # ---- PAUSED -------------------------------------------------------
     def draw_paused(self, s):
@@ -1808,25 +2788,33 @@ class Game:
         text(s, c["title"], 84, th.text, (112, 296), bold=True)
         for i, ln in enumerate(wrap(c["subtitle"], 30, 520)):
             text(s, ln, 30, th.muted, (112, 410 + i * 40))
-        pts = [(112, 580), (160, 580), (200, 520), (240, 660), (280, 560), (330, 560)]
+        pts = [(112, 526), (160, 526), (200, 490), (240, 565), (280, 515), (330, 515)]
         pygame.draw.lines(s, th.accent, False, pts, 3)
-        for i, ln in enumerate(wrap(c["help"], 24, 520)):
-            text(s, ln, 24, th.muted, (112, 710 + i * 32))
+        help_y = 590
+        for ln in wrap(c["help"], 24, 520):
+            text(s, ln, 24, th.muted, (112, help_y))
+            help_y += 30
+        greeting_help = c["greeting_guest_help"] if self.ident == "guest" else c["greeting_help"]
+        for ln in wrap(greeting_help, 24, 520):
+            text(s, ln, 24, th.accent2, (112, help_y + 10))
+            help_y += 30
         who = self.profile.get("display_name", "Guest")
         lab = f"Saving to {who}" if self.ident != "guest" else "Guest · this session only"
         pill(s, (112, 800), lab, mix(th.accent, WHITE, .3), th.panel2, size=22, h=44)
         if self.dirty:
             pill(s, (112, 856), c["unsaved"], th.accent2, mix(th.bg, th.accent2, .18), size=20, h=40)
-        y = 200
+        y = 185
         x, w = 700, 1104
         for i, o in enumerate(c["options"]):
-            h = 124 if o["kind"] == "level" else 96
+            h = 118 if o["kind"] == "level" else 88
             focused = (i == self.focus)
             rrect(s, (x, y, w, h), th.panel2 if focused else th.panel, 22,
                   border=th.accent if focused else th.border, bw=3 if focused else 2)
             v = self.draft.get(o["key"])
             rrect(s, (x + 22, y + 24, 44, 44), mix(th.bg, th.accent, .22), 12)
-            text(s, str(o["finger"]), 26, th.accent, (x + 44, y + 46), "center", bold=True)
+            unavailable = o["kind"] == "greeting" and self.ident == "guest"
+            text(s, "–" if unavailable else str(o["finger"]), 26, th.muted if unavailable else th.accent,
+                 (x + 44, y + 46), "center", bold=True)
             text(s, o["label"], 34, th.text, (x + 88, y + 46), "midleft", bold=True)
             if o["kind"] == "toggle":
                 on = bool(v)
@@ -1834,6 +2822,13 @@ class Game:
                 sw = pygame.Rect(x + w - 128, y + 22, 96, 48)
                 rrect(s, sw, th.accent if on else mix(th.bg, th.accent, .2), 24)
                 pygame.draw.circle(s, WHITE, (sw.right - 24 if on else sw.left + 24, sw.centery), 18)
+            elif o["kind"] == "greeting":
+                styles = self.cm.main_menu_greeting_styles()
+                label = next((name for name, value in styles.items() if value == self.greeting_draft), "Custom greeting")
+                if self.ident == "guest":
+                    text(s, c["greeting_guest_label"], 26, th.muted, (x + w - 32, y + 46), "midright")
+                else:
+                    text(s, label, 30, mix(th.accent, WHITE, .25), (x + w - 32, y + 46), "midright")
             else:
                 text(s, self.fmt_setting(o, v), 32, mix(th.accent, WHITE, .25), (x + w - 32, y + 46), "midright")
             if o["kind"] == "level":
@@ -1843,8 +2838,8 @@ class Game:
                 pygame.draw.rect(s, th.accent, (tx0, y + 92, int((tx1 - tx0) * frac), 10), border_radius=5)
                 pygame.draw.rect(s, WHITE, (tx0 + (tx1 - tx0) * frac - 5, y + 84, 10, 26), border_radius=3)
                 text(s, f"{int(frac * 100)}%", 22, th.muted, (x + w - 32, y + 97), "midright")
-            y += h + 14
-        self.chips(s, c["hints"], x, 862)
+            y += h + 12
+        self.chips(s, c["hints"], x, 884)
         if self.toast:
             rrect(s, (560, 944, 800, 64), th.panel2, 32, border=th.accent)
             text(s, f"{self.toast['title']} · {self.toast['sub']}", 24, th.text, (960, 976), "center", bold=True)
@@ -1888,6 +2883,15 @@ def main():
     ap.add_argument("--port", type=int, default=HUB_PORT)
     ap.add_argument("--no-hub", action="store_true", help="play alone with keyboard fakes")
     ap.add_argument("--keys", action="store_true", help="enable keyboard fakes while connected to a hub")
+    ap.add_argument("--no-adapt", action="store_true", help="turn off expression-based adaptation")
+    ap.add_argument("--no-gaze", action="store_true", help="ignore gaze completely")
+    ap.add_argument("--gaze-adaptation", choices=("on", "off"), default="on",
+                    help="gaze-adaptive HUD on (default) or off = baseline (gaze still recorded)")
+    ap.add_argument("--participant", default=None, help="participant id used in the gaze log names")
+    ap.add_argument("--mouse-gaze", action="store_true",
+                    help="SIMULATE gaze with the mouse (testing/demo without a camera)")
+    ap.add_argument("--time", default=None, metavar="HH:MM",
+                    help="day/night demo: pretend it is this time (default: the laptop clock)")
     args = ap.parse_args()
     Game(args).run_loop()
 

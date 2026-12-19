@@ -53,9 +53,18 @@ echo Installing libraries. The first time this downloads a few hundred MB
 echo and takes a few minutes - please wait...
 ".venv\Scripts\python.exe" -m pip install --upgrade pip --disable-pip-version-check -q
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt --disable-pip-version-check || goto fail
+rem Ultralytics (YOLO) also installs opencv-python. Two OpenCV packages write the
+rem same cv2 folder and break each other, so keep only opencv-contrib-python:
+".venv\Scripts\python.exe" -m pip uninstall -y opencv-python opencv-python-headless --disable-pip-version-check -q 2>nul
+".venv\Scripts\python.exe" -m pip install --force-reinstall --no-deps "opencv-contrib-python==4.11.0.86" "numpy==1.26.4" --disable-pip-version-check -q || goto fail
 echo.
 echo Checking the libraries...
 ".venv\Scripts\python.exe" -c "import mediapipe, cv2, dollarpy, pygame, bleak; print('All libraries OK - MediaPipe', mediapipe.__version__, '- OpenCV', cv2.__version__)" || goto fail
+".venv\Scripts\python.exe" -c "import ultralytics; print('YOLO (ultralytics)', ultralytics.__version__, 'OK')" || echo YOLO is not available - vision will run without object tracking.
+echo.
+echo Downloading the face / expression models (about 75 MB, once)...
+rem Not fatal: without the models face sign-in is off and Bluetooth/Guest still work.
+".venv\Scripts\python.exe" download_models.py
 echo ok> ".venv\ayatla_setup_ok"
 echo.
 echo ==================================================

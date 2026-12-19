@@ -5,13 +5,20 @@
 # Needs Python 3.10, 3.11 or 3.12 (MediaPipe 0.10.21 has no newer builds).
 # hub.py, common.py and run_ayatla.py need only the standard library.
 
-# vision.py / record_templates.py
+# vision.py / record_templates.py / yolo_tracker.py
 mediapipe==0.10.21              # vision.py uses mp.solutions, removed in MediaPipe 0.10.30+
 numpy==1.26.4                   # MediaPipe 0.10.21 needs numpy < 2
 opencv-contrib-python==4.11.0.86  # comes with mediapipe; newer builds need numpy 2
+# face_module.py (Phase IV) needs NO extra package: it uses OpenCV's FaceDetectorYN,
+# FaceRecognizerSF and dnn with three ONNX models fetched by download_models.py.
 dollarpy==0.1.1
-# Do NOT also install opencv-python: two OpenCV packages in one environment
-# break "import cv2".
+ultralytics>=8.3.0              # YOLO26n detection + ByteTrack (yolo_tracker.py)
+# numpy stays 1.26.4 (pinned above). ultralytics also pulls opencv-python,
+# which clashes with opencv-contrib-python: Setup.bat removes it and
+# force-reinstalls opencv-contrib-python automatically. By hand:
+#   python -m pip uninstall -y opencv-python opencv-python-headless
+#   python -m pip install --force-reinstall --no-deps "opencv-contrib-python==4.11.0.86" "numpy==1.26.4"
+# First vision run downloads yolo26n.pt automatically (falls back to yolo11n/yolov8n).
 
 # game.py
 pygame>=2.5

@@ -1,0 +1,19 @@
+{
+  "id": "user_02",
+  "display_name": "Player 2",
+  "best_score": 292,
+  "difficulty": "normal",
+  "avatar_color": "#FF9F5A",
+  "theme_accent": "#FF8A4C",
+  "theme_accent_2": "#5CE1E6",
+  "theme_bg": "#150C10",
+  "expression_adaptation": true,
+  "settings": {
+    "sensitivity": 0.6,
+    "hold_time": 2.0,
+    "volume": 0.7,
+    "camera": "FaceTime HD Camera",
+    "camera_index": 0,
+    "left_handed": false
+  }
+}

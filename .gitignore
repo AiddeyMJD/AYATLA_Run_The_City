@@ -1,0 +1,21 @@
+# Biometric data: face templates never go to GitHub (Phase IV, face_module.py)
+RUN - The City AYATLA/face_db/
+# Downloaded models (python download_models.py); MODELS.sha256 is kept for comparison
+RUN - The City AYATLA/models/*.onnx
+RUN - The City AYATLA/models/*.part
+# Local environment
+RUN - The City AYATLA/.venv/
+# Experiment log written by the game at runtime
+RUN - The City AYATLA/logs/adaptation.csv
+# Python bytecode
+__pycache__/
+# YOLO (Anas): downloaded weights and Ultralytics run output
+yolo*.pt
+yolov*.pt
+runs/
+ultralytics_settings.json
+
+# Runtime logs and gaze heatmaps (contain camera frames of the player)
+RUN - The City AYATLA/logs/
+# Office lock files
+~$*

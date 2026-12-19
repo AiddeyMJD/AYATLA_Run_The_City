@@ -12,11 +12,26 @@ CONTEXTS = frozenset({
     "CALIBRATION", "MAIN_MENU", "GESTURE_GUIDE", "SETTINGS", "PLAYER_MODE",
     "PLAYING", "PAUSED", "GAME_OVER", "QUIT_CONFIRM", "TRACKING_LOST",
     "BT_REGISTER",   # hands-free registration of a new Bluetooth device
+    "FACE_ENROLL",   # consent + face enrolment (face_module.py)
+    "GAZE_CALIBRATION",   # webcam gaze calibration dots (Phase IV, gaze.py)
 })
+# Ways a player can be identified. "face" and "bluetooth" both load the
+# player's saved profile; "guest" never does.
+IDENTIFIED_MODES = frozenset({"bluetooth", "face"})
+MODES = IDENTIFIED_MODES | {"guest"}
 GESTURES = frozenset({
     "jump", "squat", "lean_left", "lean_right", "open_palm", "thumbs_up", "ok_sign",
     "fingers_1", "fingers_2", "fingers_3", "fingers_4", "hold_x", "object_power_up",
     "zone_left", "zone_center", "zone_right",
+})
+# Phase IV $1 unistroke action recognition extensions (backward-compatible).
+# object_track: YOLO tracker (Anas) -> action_recognizer (Youssef)
+# action:       $1 recognizer (Youssef) -> game / HUD / logger
+ACTION_SOURCES = frozenset({"skeleton", "object"})
+ACTION_NAMES = frozenset({
+    "jump", "squat", "lean_left", "lean_right",
+    "obj_swipe_left", "obj_swipe_right", "obj_swipe_up", "obj_swipe_down",
+    "obj_circle_cw", "obj_circle_ccw", "obj_zigzag", "obj_check",
 })
 DEFAULT_SETTINGS = {
     "gesture_sensitivity": 0.72, "hold_time": 2.0, "volume": 0.8,
