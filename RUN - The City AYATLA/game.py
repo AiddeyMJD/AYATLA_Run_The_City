@@ -58,6 +58,7 @@ the live tracking box shows them with the three lane thirds. Settings row
 
 KEYS (--no-hub):  1-4 fingers_N | O ok_sign | X hold_x (hold the key) |
   Y thumbs_up (pause) | P open_palm | J jump | S squat | Left/Right lean | E object_power_up |
+  H two_circles (Main Menu: live gaze heatmap on/off) | V both_two_fingers (Main Menu: gaze cursor) |
   T toggle tracking lost | B mode bluetooth | G mode guest |
   U toggle fake user_01 | C skip calibration | F1 key help | F11 fullscreen
   F fake face recognised (user_01) | M cycle fake expression (neutral/strained/positive)
@@ -902,7 +903,7 @@ GESTURE_KEYS = {
     pygame.K_1: "fingers_1", pygame.K_2: "fingers_2", pygame.K_3: "fingers_3", pygame.K_4: "fingers_4",
     pygame.K_o: "ok_sign", pygame.K_p: "open_palm", pygame.K_y: "thumbs_up", pygame.K_j: "jump",
     pygame.K_s: "squat", pygame.K_LEFT: "lean_left", pygame.K_RIGHT: "lean_right",
-    pygame.K_e: "object_power_up",
+    pygame.K_e: "object_power_up", pygame.K_h: "two_circles", pygame.K_v: "both_two_fingers",
 }
 INPUT_LOCK = 0.45          # ignore stray gestures right after a screen change
 # Vision splits the camera picture into thirds; the player's third is their lane.
@@ -922,6 +923,29 @@ ASSIST_SPEED_MULT = 0.85    # assist mode runs at 85 % speed ...
 ASSIST_GAP_MULT = 1.2       # ... with 20 % more space between obstacle rows
 ASSIST_EASE_SECONDS = 2.0   # the change is eased in/out over this time
 ASSIST_MIN_SWITCH = 10.0    # at most one assist on/off change per 10 s
+MOTIVATION_SECONDS = 4.5    # how long an expression message stays on screen
+# Words shown for the estimated expression. They are about the run, never about
+# the player's feelings, and they never change the gameplay.
+MOTIVATION = {
+    "strained": ["Take a breath. The city will wait for you.",
+                 "Easy now. Find your rhythm on the road.",
+                 "You are doing fine. Keep your eyes on the lanes."],
+    "recovered": ["Welcome back. Back to full speed.",
+                  "Nice recovery. The city is yours again."],
+    "positive": ["You are in the zone. Keep running the city!",
+                 "Great run. Keep it going!",
+                 "Smooth moves. Chase your best score!"],
+}
+# An accepted $1 circle drawn with a tracked object activates the stored power-up.
+OBJECT_POWERUP_ACTIONS = frozenset({"obj_circle_cw", "obj_circle_ccw"})
+# Gaze cursor (Main Menu only; two fingers on both hands toggles it). Webcam gaze is
+# coarse (good calibration = up to 8 % error), so the cursor is smoothed, the
+# buttons get a generous margin and the gaze must rest on one briefly.
+MENU_CARD = (1000, 300, 800, 122, 140)   # x, first y, width, height, row step of the menu buttons
+GAZE_CURSOR_SMOOTH = 0.3     # weight of each new gaze sample (~15 per second)
+GAZE_CURSOR_DWELL = 0.35     # s on the same button before it is highlighted
+GAZE_CURSOR_MARGIN = 70      # px around the buttons that still counts
+GAZE_CURSOR_WAIT = 4.0       # s after calibration to wait for a usable gaze status
 ADAPT_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "adaptation.csv")
 ADAPT_LOG_FIELDS = ["time", "profile", "context", "source", "slot", "action", "state",
                     "strained", "positive", "confidence"]
@@ -1012,6 +1036,13 @@ class Game:
         self.expr = {"state": "neutral", "smoothed": {}, "confidence": 0.0, "at": 0.0}
         self.assist_on = False
         self.assist_changed_at = -1e9
+        self.motivation = None               # {"text", "until"}: expression message on screen
+        self.motivation_state = "neutral"
+        self.motivation_index = 0
+        self.gaze_cursor = False             # Main Menu gaze cursor (two fingers on both hands)
+        self.gaze_cursor_pending = False     # waiting for a calibration to finish first
+        self.gaze_cursor_pos = None          # smoothed canvas position
+        self.gaze_cursor_hover = (None, 0.0) # (button under the cursor, since)
         self.draft = {}
         self.greeting_draft = None
         self.dirty = False
@@ -1125,6 +1156,8 @@ class Game:
             self.on_face_enroll(m)
         elif t == "expression":
             self.on_expression(m)
+        elif t == "action":
+            self.on_action(m)
         elif t == "camera_preview":
             if isinstance(m.get("jpg"), str):
                 self.cam_preview = {"jpg": m["jpg"], "at": time.time()}
@@ -1185,6 +1218,8 @@ class Game:
         first = self.ident is None
         self.ident = ident
         self.profile = self.cm.get_profile(self.state)
+        # Saved progress: completed gesture-guide cards come back with the player.
+        self.guide_done = set(self.cm.get_progress(self.state)["guide_done"])
         self.theme = Theme(self.cm.get_theme(self.state))
         self.gp = self.cm.get_gameplay(self.state)
         self.active_settings = self.cm.get_settings(self.state)
@@ -1300,6 +1335,42 @@ class Game:
         self.expr = {"state": m.get("state", "neutral"), "smoothed": m.get("smoothed") or {},
                      "confidence": float(m.get("confidence") or 0.0), "at": time.time()}
 
+    # ----------------------------------- Phase IV: $1 object actions
+    def on_action(self, m):
+        """`action` messages from the $1 recognizer. An accepted OBJECT circle
+        (either direction) activates the stored power-up, so the player can use
+        a real object the same way as the "show your object" hand pose. Skeleton
+        actions are telemetry only: the existing gesture controls keep the game,
+        so one movement never triggers two commands."""
+        if m.get("source") != "object" or not m.get("accepted", True):
+            return
+        if m.get("name") in OBJECT_POWERUP_ACTIONS and self.context == "PLAYING":
+            self.on_gesture("object_power_up", False)
+
+    # ----------------------------------- Phase IV: expression messages
+    def update_motivation(self, now, state):
+        """Short project-related message when the estimated expression changes
+        (strained -> support, positive -> praise, strained -> calmer -> welcome back).
+        Words only: they never change the gameplay."""
+        prev, self.motivation_state = self.motivation_state, state
+        if state == prev:
+            return
+        if state == "strained":
+            kind = "strained"
+        elif prev == "strained":
+            kind = "recovered"              # was strained, now neutral or positive
+        elif state == "positive":
+            kind = "positive"
+        else:
+            return                          # positive -> neutral: nothing to say
+        pool = MOTIVATION[kind]
+        if not pool:
+            return
+        text_ = pool[self.motivation_index % len(pool)]
+        self.motivation_index += 1
+        self.motivation = {"text": text_, "until": now + MOTIVATION_SECONDS}
+        self.log_adapt("message", state)
+
     def expression_allowed(self):
         return self.adapt_enabled and bool(self.profile.get("expression_adaptation", True))
 
@@ -1315,6 +1386,7 @@ class Game:
         stale = now - self.expr["at"] > 5.0               # no estimate lately -> neutral
         state = "neutral" if stale else self.expr["state"]
         want = state == "strained"
+        self.update_motivation(now, state)
         if want != self.assist_on and now - self.assist_changed_at >= ASSIST_MIN_SWITCH:
             self.assist_on, self.assist_changed_at = want, now
             applied = self.adapt.request("emotion", "game_pace", "assist" if want else "normal")
@@ -1373,6 +1445,7 @@ class Game:
         self.ctx_entered = now
         self.focus = 0
         self.toast = None
+        self.motivation, self.motivation_state = None, "neutral"
         if ctx in ("MAIN_MENU", "PLAYER_MODE", "GAME_OVER", "GESTURE_GUIDE"):
             self.run = None
         if old == "BT_REGISTER" and ctx != "TRACKING_LOST" and not self.reg["result"]:
@@ -1544,6 +1617,99 @@ class Game:
         elif action == "gaze_continue":
             self.play("confirm")
             self.request("MAIN_MENU")
+        elif action == "toggle_heatmap":
+            self.toggle_heatmap()
+        elif action == "toggle_gaze_cursor":
+            self.toggle_gaze_cursor()
+
+    # ---- gaze cursor (Main Menu)
+    def gaze_cursor_allowed(self):
+        """Calibrated and accurate enough (good or fair) for pointing at buttons."""
+        st = self.gaze_status
+        return self.gaze_ready() and bool(st.get("calibrated")) and bool(st.get("adapt_ok"))
+
+    def toggle_gaze_cursor(self):
+        if self.gaze_cursor:
+            self.gaze_cursor = False
+            self.gaze_cursor_pos = None
+            self.play("confirm")
+            self.set_toast("Gaze cursor", "OFF", 1.5)
+            return
+        if not self.gaze_ready():
+            self.set_toast("Gaze cursor", "Gaze tracking is not available", 2.0)
+            return
+        if not self.gaze_cursor_allowed():
+            self.gaze_cursor_pending = True               # turns on after a good calibration
+            self.play("confirm")
+            self.request("GAZE_CALIBRATION")
+            return
+        self.enable_gaze_cursor()
+
+    def enable_gaze_cursor(self):
+        self.gaze_cursor, self.gaze_cursor_pending = True, False
+        self.gaze_cursor_pos, self.gaze_cursor_hover = None, (None, 0.0)
+        self.play("confirm")
+        self.set_toast("Gaze cursor ON", "Look at a button, then show OK", 2.5)
+
+    def menu_card_at(self, px, py):
+        """Index of the Main Menu button at canvas point (px, py), with a margin; None if none."""
+        x0, y0, w, h, step = MENU_CARD
+        n = len(self.content.get("options", []))
+        m = GAZE_CURSOR_MARGIN
+        if n == 0 or not (x0 - m <= px <= x0 + w + m):
+            return None
+        if py < y0 - m or py > y0 + (n - 1) * step + h + m:
+            return None
+        i = int((py - (y0 - (step - h) / 2)) // step)
+        return max(0, min(n - 1, i))
+
+    def update_gaze_cursor(self, now):
+        if self.gaze_cursor_pending and self.context == "MAIN_MENU" and now - self.ctx_entered > 0.5:
+            if self.gaze_cursor_allowed():
+                self.enable_gaze_cursor()
+            elif now - self.ctx_entered > GAZE_CURSOR_WAIT:
+                self.gaze_cursor_pending = False
+                self.set_toast("Gaze cursor", "Calibration not accurate enough - try again", 2.5)
+        if not (self.gaze_cursor and self.context == "MAIN_MENU"):
+            return
+        g = self.gaze
+        if not g.get("valid"):
+            self.gaze_cursor_hover = (None, now)
+            return
+        x, y = g["x"] * LW, g["y"] * LH
+        if self.gaze_cursor_pos is None:
+            self.gaze_cursor_pos = (x, y)
+        else:
+            px, py = self.gaze_cursor_pos
+            a = GAZE_CURSOR_SMOOTH
+            self.gaze_cursor_pos = (px + (x - px) * a, py + (y - py) * a)
+        idx = self.menu_card_at(*self.gaze_cursor_pos)
+        hover, since = self.gaze_cursor_hover
+        if idx != hover:
+            self.gaze_cursor_hover = (idx, now)
+        elif idx is not None and idx != self.focus and now - since >= GAZE_CURSOR_DWELL:
+            self.focus = idx                               # OK now confirms this button
+            self.play("select")
+
+    def draw_gaze_cursor(self, s):
+        th = self.theme
+        pill(s, (1000, 236), "GAZE CURSOR · look at a button, show OK · two fingers on both hands = off",
+             mix(th.accent, WHITE, .3), th.panel2, size=20, h=42)
+        if self.gaze_cursor_pos is None:
+            return
+        x, y = int(self.gaze_cursor_pos[0]), int(self.gaze_cursor_pos[1])
+        pygame.draw.circle(s, (0, 0, 0), (x, y), 26, 6)
+        pygame.draw.circle(s, th.accent, (x, y), 24, 4)
+        pygame.draw.circle(s, WHITE, (x, y), 5)
+
+    def toggle_heatmap(self):
+        """Live gaze heatmap overlay on/off (two closed circles on the Main Menu, or F3)."""
+        self.show_heatmap = not self.show_heatmap
+        self.play("confirm")
+        if self.show_heatmap and not self.gaze_enabled:
+            self.set_toast("Live gaze heatmap", "Gaze tracking is off - nothing to show", 2.0)
+        else:
+            self.set_toast("Live gaze heatmap", "ON" if self.show_heatmap else "OFF", 1.5)
 
     def focus_option(self, idx):
         if 0 <= idx < len(self.content.get("options", [])):
@@ -1630,9 +1796,13 @@ class Game:
     def finish_run(self):
         r = self.run
         res = self.cm.save_score(self.state, r.score)         # guests: never saved
+        prog = self.cm.record_run(self.state, r.score, r.dist / 1000.0, r.coins,
+                                  when=time.strftime("%Y-%m-%d %H:%M"))
         self.last_result = {"score": r.score, "best": res["best"], "new_best": res["new_best"],
                             "km": r.dist / 1000.0, "guest": self.ident == "guest",
-                            "name": self.profile.get("display_name", "")}
+                            "name": self.profile.get("display_name", ""),
+                            "runs": prog["runs_played"] if prog else None,
+                            "total_km": prog["total_km"] if prog else None}
         r.reported = True
         self.export_gaze_run()
         self.request("GAME_OVER")
@@ -1640,6 +1810,7 @@ class Game:
     # ---- gesture guide
     def practice(self, card_id, gesture):
         self.guide_done.add(card_id)
+        self.cm.record_guide_step(self.state, card_id)       # remembered for next time (players only)
         self.play("confirm")
         if card_id == "hold_x":
             self.guide_back_at = time.time() + 0.9        # hold X returns to the menu
@@ -1773,6 +1944,7 @@ class Game:
         self.update_adaptation(now)
         ctx = self.context
         self.update_gaze(dt)
+        self.update_gaze_cursor(now)
         if ctx == "PLAYING" and self.run is not None and not self.run.over:
             self.run.update(dt)
             self.consume_run_events()
@@ -1811,7 +1983,7 @@ class Game:
                 elif e.key == pygame.K_F2 and self.gaze_enabled:
                     self.request("GAZE_CALIBRATION")            # (re)calibrate gaze
                 elif e.key == pygame.K_F3:
-                    self.show_heatmap = not self.show_heatmap   # live heatmap overlay
+                    self.toggle_heatmap()                       # live heatmap overlay
                 elif e.key == pygame.K_F4:
                     self.gaze_rec.reset()
                     self.set_toast("Gaze heatmap reset", "New heatmap session started", 1.5)
@@ -2095,9 +2267,12 @@ class Game:
         ph = tod.phase(hour)
         pill(s, (box.right - 14, box.y + 14), f"{ph['label'].upper()} · {tod.clock_text(hour)}",
              WHITE, (*mix(th.bg, (0, 0, 0), .35), 210), size=20, h=40, anchor="topright")
+        mx, my, mw, mh, step = MENU_CARD
         for i, o in enumerate(c["options"]):
-            self.option_card(s, o, i, 1000, 300 + i * 140, 800, 122)
+            self.option_card(s, o, i, mx, my + i * step, mw, mh)
         self.chips(s, c["hints"], 1000, 880)
+        if self.gaze_cursor:
+            self.draw_gaze_cursor(s)
 
     # ---- GESTURE GUIDE ------------------------------------------------
     def draw_guide(self, s):
@@ -2294,6 +2469,8 @@ class Game:
             act.append(("Assist on: easing the pace", (120, 200, 255)))      # calm blue
         if self.adapt.get("encouragement") == "in_the_zone":
             act.append(("In the zone", th.accent))
+        if self.motivation and time.time() < self.motivation["until"]:
+            act.append((self.motivation["text"], th.accent2))
         for label, col in act:
             pill(s, (x, y), label, col, mix(th.bg, col, .22), size=22, h=44, anchor="midtop")
             y += 54
@@ -2686,7 +2863,8 @@ class Game:
         if g.get("valid"):
             pygame.draw.circle(s, (255, 255, 255), (int(g["x"] * LW), int(g["y"] * LH)), 18, 3)
         sim = " (SIMULATED: mouse)" if self.mouse_gaze else ""
-        pill(s, (LW // 2, 1000), f"LIVE GAZE HEATMAP{sim} · F3 hide · F4 reset", WHITE,
+        pill(s, (LW // 2, 1000), f"LIVE GAZE HEATMAP{sim} · two closed circles (Main Menu) = hide",
+             WHITE,
              (0, 0, 0, 200), size=22, h=44, anchor="midtop")
 
     def draw_gaze_calibration(self, s):
@@ -2772,6 +2950,8 @@ class Game:
         text(s, L["distance"], 22, th.muted, (1020, 590), bold=True)
         text(s, f"{res['km']:.1f} KM", 46, th.text, (1020, 620), bold=True)
         note = L["guest_note"] if res["guest"] else L["saved_note"]
+        if res.get("runs"):
+            note += f"  Run {res['runs']} · {res['total_km']:.1f} km in total."
         text(s, note, 22, th.dim, (LW // 2, 700), "midtop")
         for i, card in enumerate(c["cards"]):
             x = 150 + i * 580

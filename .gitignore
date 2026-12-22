@@ -19,3 +19,4 @@ ultralytics_settings.json
 RUN - The City AYATLA/logs/
 # Office lock files
 ~$*
+RUN - The City AYATLA/models/*.task

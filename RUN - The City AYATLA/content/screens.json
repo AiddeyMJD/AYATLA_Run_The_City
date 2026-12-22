@@ -15,7 +15,9 @@
     "fingers_4":       { "label": "4 fingers",    "detected": "4 fingers detected" },
     "ok_sign":         { "label": "OK sign",      "detected": "OK sign detected" },
     "hold_x":          { "label": "Hold X",       "detected": "Hold X detected" },
-    "object_power_up": { "label": "Object",       "detected": "Object detected" }
+    "object_power_up": { "label": "Object",       "detected": "Object detected" },
+    "two_circles":     { "label": "Two closed circles", "detected": "Two closed circles detected" },
+    "both_two_fingers": { "label": "Two fingers on both hands", "detected": "Two fingers on both hands detected" }
   },
 
   "screens": {
@@ -58,7 +60,9 @@
         "fingers_3": "focus_3",
         "fingers_4": "focus_4",
         "ok_sign": "confirm",
-        "hold_x": "goto:QUIT_CONFIRM"
+        "hold_x": "goto:QUIT_CONFIRM",
+        "two_circles": "toggle_heatmap",
+        "both_two_fingers": "toggle_gaze_cursor"
       },
       "by_mode": {
         "guest":     { "status": "BODY TRACKING ACTIVE" },

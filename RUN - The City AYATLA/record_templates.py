@@ -55,6 +55,8 @@ CATALOG = [
     ("thumbs_up", "hand", "Thumbs up: make a fist with your thumb pointing straight up. (Pauses the game.)"),
     ("open_palm", "hand", "Show an open, flat palm to the camera with the fingers spread."),
     ("ok_sign", "hand", "Touch your thumb and index fingertips (a circle); the other three fingers point up."),
+    ("closed_circle", "hand", "Curl all four fingers down and touch the thumb tip to the curled index "
+                              "fingertip (an OK sign with every finger folded). Two hands = heatmap toggle."),
     ("fingers_1", "hand", "One finger up (index), thumb folded."),
     ("fingers_2", "hand", "Two fingers up (index + middle), thumb folded."),
     ("fingers_3", "hand", "Three fingers up, thumb folded."),

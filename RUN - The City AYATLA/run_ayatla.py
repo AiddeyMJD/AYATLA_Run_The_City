@@ -13,6 +13,9 @@ run_ayatla.py - start the whole AYATLA system with ONE command.
     python run_ayatla.py --gaze-adaptation off   record gaze, but no gaze-adaptive UI
                                           (baseline condition for experiments)
     python run_ayatla.py --participant P03       label the gaze logs (experiments)
+    python run_ayatla.py --experiment P01       hands-vs-object experiment (instead of the game)
+    python run_ayatla.py --ar-lan         AR on a SECOND laptop: the hub also accepts the Unity
+                                          AR viewer from the local network (read-only run feed)
 
 (or double-click AYATLA.bat)
 
@@ -197,6 +200,12 @@ def main():
     ap.add_argument("--gaze-adaptation", choices=("on", "off"), default="on",
                     help="game: gaze-adaptive HUD on (default) or off (baseline)")
     ap.add_argument("--participant", default=None, help="game: participant id for gaze logs")
+    ap.add_argument("--ar-lan", action="store_true",
+                    help="hub: let the Unity AR viewer on ANOTHER laptop (same network) connect; "
+                         "it only receives the live run, nothing from the camera")
+    ap.add_argument("--experiment", default=None, metavar="ID",
+                    help="run the hands-vs-object experiment for participant ID instead of the game "
+                         "(results: experiment_data/, analyse with anova.py)")
     args = ap.parse_args()
 
     os.system("")                  # turns on ANSI colours in old Windows consoles
@@ -218,6 +227,8 @@ def main():
 
     # A start value, not a lock: Settings can still switch the camera later.
     hub_args = ["--camera", str(camera)]
+    if args.ar_lan:
+        hub_args.append("--lan")
     vision_args = ["--start-camera", str(camera), "--yolo-every", str(max(1, args.yolo_every))]
     if args.lean_view:
         vision_args.append("--lean-view")
@@ -235,9 +246,14 @@ def main():
     hub = Managed("hub", "hub.py", hub_args, ready_text="Listening on", verbose=args.verbose)
     clients = [Managed("vision", "vision.py", vision_args, verbose=args.verbose)]
     clients.append(Managed("action", "action_recognizer.py", ["--mode", "hub"], verbose=args.verbose))
-    if not args.no_bluetooth:
-        clients.append(Managed("bt", "bluetooth_id.py", verbose=args.verbose))
-    game = Managed("game", "game.py", game_args, verbose=args.verbose)
+    if args.experiment:
+        # Experiment mode: same vision + $1 services, but the experiment window replaces the game
+        # (no Bluetooth needed). It ends when the experiment window is closed.
+        game = Managed("exper", "experiment.py", ["--participant", args.experiment], verbose=args.verbose)
+    else:
+        if not args.no_bluetooth:
+            clients.append(Managed("bt", "bluetooth_id.py", verbose=args.verbose))
+        game = Managed("game", "game.py", game_args, verbose=args.verbose)
     clients.append(game)
     everyone = [hub] + clients
 

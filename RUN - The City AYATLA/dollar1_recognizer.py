@@ -53,7 +53,9 @@ DIRECTIONAL_ANGLE_RANGE = math.radians(15.0)
 DEFAULT_SCORE_THRESHOLD = 0.72
 SKELETON_MIN_POINTS = 12
 SKELETON_MIN_PATH = 0.65         # shoulder widths (aspect-corrected; filters micro-jitter)
-OBJECT_MIN_POINTS = 8
+# YOLO runs on every 2nd-3rd frame, so an object is seen only ~4-6 times a second on a
+# laptop; a 1-2 s circle then has just 5-9 samples (8 never matched in a simulation).
+OBJECT_MIN_POINTS = 5
 OBJECT_MIN_PATH_NORM = 0.14      # fraction of frame width/height (normalized [0..1])
 OBJECT_IDLE_SECONDS = 0.35       # pause duration that ends an object gesture stroke
 OBJECT_STALE_SECONDS = 1.5       # drop track buffer if unseen for this long

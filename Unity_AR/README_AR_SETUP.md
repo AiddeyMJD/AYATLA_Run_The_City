@@ -12,11 +12,12 @@ AYATLA run.
 |---|---|---|---|
 | 1 | AR object on the marker, animated by `DemoRunSimulator` (labelled *DEMO (simulated)*) | No | "Display an AR object" |
 | 2 | Same object driven by the real game over the hub | Yes (keyboard mode, see §7) | Integration bonus |
+| 3 | Real gesture-controlled game on laptop A, AR on a **separate laptop B** over the local network (see §7b) | Yes (full system) | "AR on a separate device" |
 
 Honest limits (state them in the paper and presentation):
 - It runs in the **Unity Editor Play Mode** with Vuforia's *Webcam Play Mode*. It is not a phone app. Vuforia documents Webcam Play Mode for testing at a PC; I could not confirm support for standalone Windows desktop builds, so do not plan a build.
 - It is **marker-based AR** (a printed image target), not markerless plane detection.
-- A webcam can normally be opened by only one program. In the Tier 2 demo AYATLA runs in **keyboard mode** (no gesture tracking), because `vision.py` would hold the camera. Gesture control and AR together would need a second camera. I have not tested that, so do not claim it.
+- A webcam can normally be opened by only one program. In the Tier 2 demo AYATLA runs in **keyboard mode** (no gesture tracking), because `vision.py` would hold the camera. Gesture control and AR together need a second camera, so run the AR on a **second laptop** (Tier 3, §7b): that laptop's webcam is used only by Unity, and the heavy Unity load stays off the gaming laptop's CPU. The two-laptop setup has been tested on one computer only (hub tests with a non-loopback connection), not yet with a real second laptop and Vuforia, so do not claim that until you have run it.
 
 ## 1. Check your Unity version (Unity Hub is only the launcher)
 
@@ -94,6 +95,24 @@ Nothing existing was removed. `run_state` fields are nested under `"data"` so `v
 6. Press Enter in the console for the next run; `q` + Enter quits everything.
 
 If the AR stays on "waiting for AYATLA hub": the hub is not running, or something else holds port 5000 (close old `hub.py` windows). Loopback only, so no firewall prompt is expected.
+
+## 7b. Tier 3 – AR on a second laptop (full gesture game on laptop A)
+
+Why: Unity + Vuforia is heavy. Running it next to vision.py (MediaPipe + YOLO) on one laptop starves both, and both want a webcam. So the game stays on **laptop A** and Unity runs on **laptop B** (its own webcam sees the printed marker).
+
+**Laptop A (game):**
+1. Put both laptops on the same Wi-Fi / hotspot. On Windows set that network to **Private**.
+2. Start the system with the extra flag: `python run_ayatla.py --ar-lan` (or `python hub.py --lan` if you start the pieces by hand).
+3. The `[hub]` line prints: `AR laptop: set Host to one of 192.168.x.x ...`. Note that address.
+4. The first time, Windows asks to allow Python through the firewall: allow it for **Private** networks only.
+
+**Laptop B (Unity):**
+1. In the Unity Hierarchy select `AYATLA_AR` → `AyatlaHubClient` → set **Host** to laptop A's address from step 3 (Port stays 5000).
+2. Press **Play** and show the marker. The HUD changes from "waiting for AYATLA hub" to the live run.
+
+What laptop B can see (and nothing else): the screen name (`context`) and the run snapshot (`run_state`: lane, score, obstacles, coins). It cannot send anything that changes the game and it never receives camera images, faces, gaze, identities or settings. Without `--ar-lan` the hub listens on this computer only. These rules are enforced in `hub.py` and tested in `test_ar_feed.py` (`RemoteArTest`).
+
+If B does not connect: check both laptops show the same network name, ping A from B, and check the firewall rule (Private). A guest/hotel Wi-Fi often blocks device-to-device traffic: use a phone hotspot.
 
 ## 8. Demonstration script (3 minutes)
 

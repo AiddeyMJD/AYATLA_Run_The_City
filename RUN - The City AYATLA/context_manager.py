@@ -198,6 +198,9 @@ class ContextManager:
             "best_score": f"{int(p.get('best_score', 0)):,}",
             "difficulty": p.get("difficulty", "normal"),
             "profile_id": p.get("id", GUEST_ID),
+            "runs_played": str(int(self.get_progress(state)["runs_played"])),
+            "total_km": f"{float(self.get_progress(state)['total_km']):.1f}",
+            "guide_steps": str(len(self.get_progress(state)["guide_done"])),
         }
 
     def _effective_gesture_map(self, state):
@@ -321,3 +324,51 @@ class ContextManager:
             ok = self._persist_profile(pid)
             return {"saved": ok, "new_best": True, "best": score, "previous_best": prev}
         return {"saved": False, "new_best": False, "best": prev, "previous_best": prev}
+
+    # ------------------------------------------------------------ progress
+    # Phase IV: "keep track of the user's progress in their profile: if they
+    # reach a step and enter again, it is remembered". Identified players only;
+    # guests never store anything.
+    PROGRESS_DEFAULT = {"runs_played": 0, "total_km": 0.0, "total_coins": 0,
+                        "guide_done": [], "last_played": ""}
+
+    def get_progress(self, state):
+        """Saved progress of the identified player (defaults for a guest)."""
+        pid = self.profile_id(state)
+        saved = {} if pid == GUEST_ID else (self.profiles[pid].get("progress") or {})
+        out = copy.deepcopy(self.PROGRESS_DEFAULT)
+        out.update({k: v for k, v in saved.items() if k in out})
+        out["guide_done"] = [str(x) for x in out["guide_done"]]
+        return out
+
+    def _save_progress(self, pid, progress):
+        updated = copy.deepcopy(self.profiles[pid])
+        updated["progress"] = progress
+        if not self._write_json_atomic(self.dir / "profiles" / f"{pid}.json", updated):
+            return False
+        self.profiles[pid]["progress"] = progress
+        return True
+
+    def record_run(self, state, score, km, coins, when=""):
+        """Count a finished run in the player's progress. Returns the new progress."""
+        pid = self.profile_id(state)
+        if pid == GUEST_ID:
+            return None
+        p = self.get_progress(state)
+        p["runs_played"] = int(p["runs_played"]) + 1
+        p["total_km"] = round(float(p["total_km"]) + max(0.0, float(km)), 3)
+        p["total_coins"] = int(p["total_coins"]) + max(0, int(coins))
+        p["last_played"] = when
+        self._save_progress(pid, p)
+        return p
+
+    def record_guide_step(self, state, card_id):
+        """Remember a completed gesture-guide card. True if it was new."""
+        pid = self.profile_id(state)
+        if pid == GUEST_ID:
+            return False
+        p = self.get_progress(state)
+        if card_id in p["guide_done"]:
+            return False
+        p["guide_done"].append(card_id)
+        return self._save_progress(pid, p)

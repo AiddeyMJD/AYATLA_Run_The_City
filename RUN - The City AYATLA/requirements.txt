@@ -20,6 +20,9 @@ ultralytics>=8.3.0              # YOLO26n detection + ByteTrack (yolo_tracker.py
 #   python -m pip install --force-reinstall --no-deps "opencv-contrib-python==4.11.0.86" "numpy==1.26.4"
 # First vision run downloads yolo26n.pt automatically (falls back to yolo11n/yolov8n).
 
+# anova.py (analysis of the hands-vs-object experiment; also installed by ultralytics)
+scipy>=1.10
+
 # game.py
 pygame>=2.5
 

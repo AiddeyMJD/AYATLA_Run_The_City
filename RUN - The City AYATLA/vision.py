@@ -704,6 +704,12 @@ def point_distance(a, b) -> float:
     return math.dist((a.x, a.y), (b.x, b.y))
 
 
+# Tune (closed circle): thumb-index tip gap, and how far the thumb tip may reach
+# across the knuckles towards the pinky (palm widths) before it counts as a fist.
+CIRCLE_TIP_GAP = 0.35
+CIRCLE_THUMB_ACROSS = 0.15
+
+
 def hand_pose_name(hand_landmarks) -> Optional[str]:
     """Rule-based sign classifier; landmarks are normalized 2D image points."""
     lm = hand_landmarks.landmark
@@ -745,6 +751,17 @@ def hand_pose_name(hand_landmarks) -> Optional[str]:
     if curled and thumb_up:
         return "thumbs_up"
 
+    # Closed circle: an OK sign with the other three fingers curled DOWN too.
+    # Middle/ring/pinky curled, the index bent down so its tip meets the thumb
+    # tip, and the thumb stays on the index side (in a plain fist it lies
+    # across the fingers). Only used in pairs: both hands = heatmap toggle.
+    others_curled = all(from_wrist(tip) <= from_wrist(pip) for tip, pip in ((12, 10), (16, 14), (20, 18)))
+    index_bent = lm[8].y > lm[6].y
+    ax, ay = lm[17].x - lm[5].x, lm[17].y - lm[5].y
+    across = ((thumb_tip.x - lm[5].x) * ax + (thumb_tip.y - lm[5].y) * ay) / max(math.hypot(ax, ay), 1e-6)
+    if others_curled and index_bent and tip_gap < CIRCLE_TIP_GAP and across / palm_width < CIRCLE_THUMB_ACROSS:
+        return "closed_circle"
+
     non_thumb_count = sum(extended.values())
     # Require an extended, spread hand for open_palm. This keeps four fingers
     # plus thumb distinct from fingers_4 (which requires folded thumb).
@@ -764,7 +781,8 @@ def hand_pose_name(hand_landmarks) -> Optional[str]:
 # (made with the recorder app, record_templates.py). The rules still work
 # without any samples; recorded samples teach vision YOUR way of doing a sign.
 # ---------------------------------------------------------------------------
-HAND_SIGNS = ("open_palm", "thumbs_up", "ok_sign", "fingers_1", "fingers_2", "fingers_3", "fingers_4")
+HAND_SIGNS = ("open_palm", "thumbs_up", "ok_sign", "fingers_1", "fingers_2", "fingers_3", "fingers_4",
+              "closed_circle")
 # Signs usually shown with the hand sideways (fingers not pointing up).
 SIDEWAYS_SIGNS = ("thumbs_up",)
 HAND_COORDINATES = ("hand v1: 21 landmarks, wrist at origin, wrist->middle knuckle pointing up, "
@@ -935,6 +953,7 @@ class TwoThumbsToggle:
     fire again. While the pose is shown (and for a moment after) `suppressing`
     is True so the single-hand "thumbs_up" gesture (pause) is not sent for it."""
 
+    SIGN = "thumbs_up"   # the sign both hands must show
     HOLD = 0.35          # seconds both thumbs must stay up
     REARM = 0.4          # seconds without the pose before it can fire again
     SUPPRESS_AFTER = 0.6
@@ -945,7 +964,7 @@ class TwoThumbsToggle:
         self.last_seen = -1e9
         self.released_since = None
 
-    def both_thumbs_up(self, hand_results, matcher, aspect) -> bool:
+    def both_hands_show_sign(self, hand_results, matcher, aspect) -> bool:
         if not hand_results or not hand_results.multi_hand_landmarks:
             return False
         hands = hand_results.multi_hand_landmarks
@@ -954,13 +973,15 @@ class TwoThumbsToggle:
         handed = hand_results.multi_handedness or []
         for i, hand in enumerate(hands[:2]):
             label = handed[i].classification[0].label if i < len(handed) else "Right"
-            if classify_hand_sign(hand, label, matcher, aspect)[0] != "thumbs_up":
+            if classify_hand_sign(hand, label, matcher, aspect)[0] != self.SIGN:
                 return False
         return True
 
+    both_thumbs_up = both_hands_show_sign
+
     def update(self, hand_results, matcher, aspect, now) -> bool:
         """True exactly once when the gesture has been held long enough."""
-        if self.both_thumbs_up(hand_results, matcher, aspect):
+        if self.both_hands_show_sign(hand_results, matcher, aspect):
             self.last_seen = now
             self.released_since = None
             if self.since is None:
@@ -979,6 +1000,23 @@ class TwoThumbsToggle:
 
     def suppressing(self, now) -> bool:
         return now - self.last_seen <= self.SUPPRESS_AFTER
+
+
+class TwoCirclesToggle(TwoThumbsToggle):
+    """Both hands held up as closed circles (gesture "two_circles"): the game
+    toggles the live gaze heatmap on the Main Menu. Held a little longer than
+    the thumbs toggle so it cannot happen by accident."""
+
+    SIGN = "closed_circle"
+    HOLD = 0.6
+
+
+class TwoFingersBothToggle(TwoThumbsToggle):
+    """Two fingers up on BOTH hands (gesture "both_two_fingers"): the game
+    turns the gaze cursor on the Main Menu on/off."""
+
+    SIGN = "fingers_2"
+    HOLD = 0.6
 
 
 def x_pose_by_rules(landmarks) -> bool:
@@ -1660,6 +1698,8 @@ def main():
     debug_scale = min(1.0, max(0.25, args.debug_scale))
     lean_view = args.lean_view                # debug window: only lane lines + squat/jump line
     two_thumbs = TwoThumbsToggle()
+    two_circles = TwoCirclesToggle()
+    two_twos = TwoFingersBothToggle()
     notice_text, notice_until = "", 0.0
     hands_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hands")
     face_worker = FaceWorker(face, hub) if face is not None else None
@@ -1793,6 +1833,14 @@ def main():
                 notice_until = now + 1.5
                 print(f"[vision] {notice_text}")
 
+            # Two-hand signs for the Main Menu (not while calibrating):
+            # both closed circles = live gaze heatmap, both two fingers = gaze cursor.
+            for toggle, gesture_name in ((two_circles, "two_circles"), (two_twos, "both_two_fingers")):
+                if (toggle.update(hand_results, hand_detector.matcher, frame.shape[1] / frame.shape[0], now)
+                        and state.get("context") != "CALIBRATION"):
+                    last_gesture, last_score = gesture_name, 1.0
+                    hub.send({"type": "gesture", "gesture": gesture_name, "score": 1.0, "repeat": False})
+
             if body_seen:
                 last_body_seen = now
                 if tracking_lost_sent:
@@ -1858,6 +1906,10 @@ def main():
                 )
                 if hand_match == "thumbs_up" and two_thumbs.suppressing(now):
                     hand_match = None             # two thumbs up is the view toggle, not "pause"
+                if hand_match == "closed_circle":
+                    hand_match = None             # only meaningful with both hands (two_circles)
+                if hand_match == "fingers_2" and two_twos.suppressing(now):
+                    hand_match = None             # both hands = gaze cursor toggle, not "option 2"
                 if hand_match:
                     last_gesture, last_score = hand_match, 1.0
                     hub.send({"type": "gesture", "gesture": hand_match, "score": 1.0, "repeat": False})

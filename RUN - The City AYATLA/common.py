@@ -23,6 +23,8 @@ GESTURES = frozenset({
     "jump", "squat", "lean_left", "lean_right", "open_palm", "thumbs_up", "ok_sign",
     "fingers_1", "fingers_2", "fingers_3", "fingers_4", "hold_x", "object_power_up",
     "zone_left", "zone_center", "zone_right",
+    "two_circles",   # both hands as closed circles: live gaze heatmap on/off (Main Menu)
+    "both_two_fingers",   # two fingers up on both hands: gaze cursor on/off (Main Menu)
 })
 # Phase IV $1 unistroke action recognition extensions (backward-compatible).
 # object_track: YOLO tracker (Anas) -> action_recognizer (Youssef)
